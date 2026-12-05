@@ -233,3 +233,7 @@ node_modules/
 
 # VS Code
 .vscode/
+# Base de datos local de desarrollo
+*.db
+respaldos/
+resultados_prompt_injection.json

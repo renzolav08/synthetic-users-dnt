@@ -176,12 +176,16 @@ def get_session_tokens(session_id: str) -> dict:
 
 load_dotenv()
 
-client = AsyncOpenAI(
+# Todas las llamadas al LLM pasan por ClienteLLMSeguro: agrega la política
+# anti prompt injection y filtra cada salida (RF-SEG-12, RF-SEG-13).
+from app.security.llm_guard import ClienteLLMSeguro, delimitar
+
+client = ClienteLLMSeguro(AsyncOpenAI(
     api_key=os.getenv("DEEPSEEK_API_KEY"),
     base_url="https://api.deepseek.com",
     timeout=60.0,
     max_retries=2,
-)
+))
 
 _deepseek_sem = asyncio.Semaphore(3)  # máximo 3 llamadas concurrentes a DeepSeek
 tavily_client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
@@ -502,7 +506,7 @@ async def sintetizar_resultados_web(
 Sector: {contexto.sector} | Pais: {contexto.pais} | Usuarios: {contexto.usuarios_objetivo}
 
 RESULTADOS:
-{texto_resultados}
+{delimitar(texto_resultados, "resultados de búsqueda web (Tavily)")}
 
 Responde SOLO con JSON, valores cortos (max 1 oración cada uno):
 {{
@@ -1536,6 +1540,9 @@ REGLAS:
 - Sé específico: no "usuarios" genérico, sino quiénes exactamente (ej: "Madres trabajadoras 30-45 años", "Directores de compras de PYMEs")
 - Las preguntas_clave deben ser abiertas y orientadas a descubrir problemas reales, NO validar la solución
 - Ordena los stakeholders de mayor a menor relevancia
+- SÉ CONCISO (la respuesta debe generarse rápido): cada "elemento" del SIPOC en máximo 8 palabras,
+  cada "descripcion" en máximo 30 palabras, cada pregunta en una sola oración y el
+  "razonamiento" en máximo 2 oraciones
 - NO incluyas texto fuera del JSON"""
 
     # DeepSeek a veces devuelve contenido vacío o JSON irreparable — reintentar
@@ -1549,7 +1556,10 @@ REGLAS:
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
             max_tokens=4000,
-            temperature=0.4
+            temperature=0.4,
+            # OE3 (< 10 s): es una tarea de extracción estructurada (SIPOC → JSON); el modo
+            # "thinking" de deepseek-v4-flash gastaba ~35 % de los tokens en razonamiento oculto.
+            extra_body={"thinking": {"type": "disabled"}},
         )
         contenido = response.choices[0].message.content
         if contenido and contenido.strip():

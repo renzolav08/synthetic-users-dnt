@@ -19,13 +19,17 @@ const COLOR_VEREDICTO: Record<string, string> = {
 export default function Sidebar() {
   const router = useRouter()
   const pathname = usePathname()
-  const { user, logout } = useAuth()
+  const { user, logout, puede } = useAuth()
   const { entradas, limpiar } = useHistorialStore()
   const { idea: ideaActiva, stakeholders } = useExplorarStore()
   const sesionActiva = !!ideaActiva && stakeholders.length > 0
   const [mobileOpen, setMobileOpen] = useState(false)
 
-  if (pathname === '/login' || pathname === '/') return null
+  const PAGINAS_PUBLICAS = ['/', '/login', '/privacidad', '/recuperar', '/restablecer']
+  if (PAGINAS_PUBLICAS.includes(pathname)) return null
+
+  const verAdmin = ['gestionar_usuarios', 'vincular_dnt', 'panel_consumo', 'ver_auditoria', 'panel_agregado']
+    .some(p => puede(p))
 
   const initials = user?.nombre
     ? user.nombre.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase()
@@ -116,6 +120,32 @@ export default function Sidebar() {
           Historial
         </button>
 
+        <button
+          onClick={() => router.push('/cuenta')}
+          className={`w-full flex items-center gap-2 rounded-xl px-3 py-2 text-sm transition-colors text-left ${
+            pathname === '/cuenta' ? 'bg-gray-800 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800'
+          }`}
+        >
+          <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+          </svg>
+          Mi cuenta y privacidad
+        </button>
+
+        {verAdmin && (
+          <button
+            onClick={() => router.push('/admin')}
+            className={`w-full flex items-center gap-2 rounded-xl px-3 py-2 text-sm transition-colors text-left ${
+              pathname === '/admin' ? 'bg-gray-800 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800'
+            }`}
+          >
+            <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+            </svg>
+            Administración
+          </button>
+        )}
+
         {sesionActiva && (
           <button
             onClick={() => router.push('/explorar')}
@@ -175,6 +205,7 @@ export default function Sidebar() {
             <div className="flex-1 min-w-0">
               <p className="text-white text-xs font-medium truncate">{user.nombre}</p>
               <p className="text-gray-500 text-[10px] truncate">{user.email}</p>
+              <p className="text-blue-400/80 text-[9px] uppercase tracking-wider truncate">{user.rol?.replace(/_/g, ' ')}</p>
             </div>
             <button
               onClick={logout}

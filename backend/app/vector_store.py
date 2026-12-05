@@ -22,11 +22,11 @@ _openai_client: AsyncOpenAI | None = None
 
 
 def _get_database_url() -> str:
-    url = os.getenv("DATABASE_URL", "")
+    url = os.getenv("DATABASE_URL", "").strip()
     # asyncpg requiere postgresql://, Render provee postgres://
     if url.startswith("postgres://"):
         url = "postgresql://" + url[len("postgres://"):]
-    return url
+    return url if url.startswith("postgresql://") else ""
 
 
 def _openai() -> AsyncOpenAI:
@@ -45,12 +45,13 @@ async def _get_pool() -> asyncpg.Pool | None:
         print("⚠️  DATABASE_URL no configurado — vector store desactivado", flush=True)
         return None
     try:
-        print(f"🔌 Conectando a Postgres: {db_url[:50]}...", flush=True)
+        # No se imprime la URL: contiene usuario y contraseña de la base de datos.
+        print("🔌 Conectando a Postgres...", flush=True)
         _pool = await asyncpg.create_pool(db_url, min_size=1, max_size=5, timeout=15)
         print("✅ Pool de Postgres creado correctamente", flush=True)
         return _pool
     except Exception as e:
-        print(f"❌ No se pudo conectar a Postgres: {e}", flush=True)
+        print(f"❌ No se pudo conectar a Postgres: {type(e).__name__}", flush=True)
         return None
 
 
@@ -226,6 +227,41 @@ async def buscar_en_documentos(session_id: str, consulta: str, n: int = 4) -> li
     except Exception as e:
         logger.warning(f"buscar_en_documentos error: {e}")
         return []
+
+
+async def documentos_de_sesiones(session_ids: list[str]) -> list[dict]:
+    """Derecho de acceso (ARCO): nombre y texto de los documentos del titular."""
+    pool = await _get_pool()
+    if not pool or not session_ids:
+        return []
+    try:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT session_id, nombre, chunk_idx, texto FROM document_vectors
+                WHERE session_id = ANY($1::text[]) ORDER BY session_id, nombre, chunk_idx
+            """, session_ids)
+        return [dict(r) for r in rows]
+    except Exception as e:
+        logger.warning(f"documentos_de_sesiones error: {e}")
+        return []
+
+
+async def borrar_vectores_de_sesiones(session_ids: list[str]) -> int:
+    """Derecho de cancelación (ARCO): borra memoria y documentos vectorizados."""
+    pool = await _get_pool()
+    if not pool or not session_ids:
+        return 0
+    total = 0
+    try:
+        async with pool.acquire() as conn:
+            for tabla in ("memory_vectors", "document_vectors"):
+                res = await conn.execute(
+                    f"DELETE FROM {tabla} WHERE session_id = ANY($1::text[])", session_ids
+                )
+                total += int(res.split()[-1])
+    except Exception as e:
+        logger.warning(f"borrar_vectores_de_sesiones error: {e}")
+    return total
 
 
 async def listar_documentos(session_id: str) -> list[str]:

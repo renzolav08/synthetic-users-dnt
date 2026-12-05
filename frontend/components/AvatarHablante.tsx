@@ -1,8 +1,8 @@
 'use client'
+import { authFetch } from '@/utils/api'
 
 import { useEffect, useRef, useState } from 'react'
 
-const SIMLI_KEY = process.env.NEXT_PUBLIC_SIMLI_API_KEY ?? ''
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000/api'
 
 // Audio global — solo uno reproduce a la vez
@@ -60,7 +60,7 @@ export default function AvatarHablante({
     async function hablar() {
       setHablando(true)
       try {
-        const res = await fetch(`${API}/tts`, {
+        const res = await authFetch(`${API}/tts`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ texto: textoParaHablar ?? '', genero }),

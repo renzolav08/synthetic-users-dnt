@@ -1,4 +1,6 @@
 'use client'
+import AvisoIA from '@/components/AvisoIA'
+import { authFetch } from '@/utils/api'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -68,7 +70,7 @@ function SupuestosPanel({ idea }: { idea: string }) {
     if (supuestos.length > 0 || cargando) return
     setCargando(true)
     setError(null)
-    fetch(`${API}/supuestos`, {
+    authFetch(`${API}/supuestos`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ idea_texto: idea }),
@@ -277,7 +279,7 @@ function PerfilesPanel({
     if (perfiles.length > 0 || cargando) return
     setErrorPerfiles(null)
     setCargandoPerfilesPor(stakeholder.id, true)
-    fetch(`${API}/explorar/perfiles-stakeholder`, {
+    authFetch(`${API}/explorar/perfiles-stakeholder`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ idea_texto: idea, stakeholder, sector, pais, ciudad: ciudad || undefined, cantidad: 4 }),
@@ -292,7 +294,7 @@ function PerfilesPanel({
   async function generarMasPerfiles() {
     setGenerandoMas(true); setErrorMas(null)
     try {
-      const res = await fetch(`${API}/explorar/perfiles-stakeholder`, {
+      const res = await authFetch(`${API}/explorar/perfiles-stakeholder`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idea_texto: idea, stakeholder, sector, pais, ciudad: ciudad || undefined, cantidad: 2 }),
@@ -312,7 +314,7 @@ function PerfilesPanel({
     if (insightsDisponibles.length < 2) return
     setCargandoPatronesPor(stakeholder.id, true)
     try {
-      const res = await fetch(`${API}/explorar/patrones`, {
+      const res = await authFetch(`${API}/explorar/patrones`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -561,7 +563,7 @@ function ConversacionPanel({ perfil, convKey, idea }: { perfil: PerfilSintetico;
     addMensaje(convKey, { rol: 'emprendedor', contenido: texto })
     setRespondiendo(true)
     try {
-      const res = await fetch(`${API}/explorar/conversar`, {
+      const res = await authFetch(`${API}/explorar/conversar`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -783,7 +785,7 @@ export default function ExplorarPage() {
     if (!idea) return
     setCargandoStakeholders(true); setErrorStakeholders(null)
     try {
-      const res = await fetch(`${API}/explorar/stakeholders`, {
+      const res = await authFetch(`${API}/explorar/stakeholders`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -847,7 +849,7 @@ export default function ExplorarPage() {
     const supuestosParaSintesis = supuestos.filter(s => activosIds.includes(s.id))
 
     try {
-      const res = await fetch(`${API}/sintetizar-exploracion`, {
+      const res = await authFetch(`${API}/sintetizar-exploracion`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -945,6 +947,7 @@ export default function ExplorarPage() {
 
   return (
     <div className="relative">
+      <AvisoIA className="mx-4 mt-3 md:mx-6" />
       {/* Overlay de síntesis — montado en document.body via portal para escapar overflow:hidden del layout */}
       {cargandoSintesis && overlayEl && createPortal(
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 9999, background: 'rgba(3,7,18,0.93)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '20px' }}>

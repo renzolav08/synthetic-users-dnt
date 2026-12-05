@@ -1,0 +1,83 @@
+# Controles de seguridad en cada push y pull request (fase S3 del plan de seguridad).
+# Un hallazgo en cualquiera de los jobs deja el pipeline en rojo y bloquea el merge
+# si la rama main tiene "Require status checks" activado.
+name: Seguridad
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 11 * * 1"   # lunes 06:00 Lima: revisa CVE nuevas aunque no haya cambios
+
+permissions:
+  contents: read
+
+jobs:
+  secretos:
+    name: Secretos en el repositorio (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz \
+            | tar -xz gitleaks
+          # En pull requests solo se revisan los commits nuevos; en main, el árbol actual.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ./gitleaks git --config .gitleaks.toml --redact --log-opts="${{ github.event.pull_request.base.sha }}..HEAD" .
+          else
+            ./gitleaks dir --config .gitleaks.toml --redact .
+          fi
+
+  backend:
+    name: Back-end (pruebas de seguridad + pip-audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Dependencias
+        run: |
+          pip install --upgrade pip
+          pip install numpy==1.26.4 --only-binary=:all:
+          pip install -r requirements.txt
+      - name: Pruebas PS-01..PS-12 y prompt injection
+        run: python -m pytest tests -q
+      - name: Vulnerabilidades conocidas en dependencias (pip-audit)
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt --strict --desc
+
+  frontend:
+    name: Front-end (build + npm audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Tipos y compilación
+        env:
+          JWT_SECRET: solo-para-compilar-en-ci-0123456789abcdef
+          NEXTAUTH_SECRET: solo-para-compilar-en-ci
+          NEXT_PUBLIC_API_URL: http://localhost:8000
+        run: |
+          npx tsc --noEmit
+          npm run build
+      - name: Vulnerabilidades altas o críticas (npm audit)
+        run: npm audit --omit=dev --audit-level=moderate

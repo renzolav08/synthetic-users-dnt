@@ -4,6 +4,8 @@ import './globals.css'
 import { AuthProvider } from '@/contexts/AuthContext'
 import NextAuthProvider from './NextAuthProvider'
 import Sidebar from './Sidebar'
+import ConsentimientoModal from '@/components/ConsentimientoModal'
+import AvisoLimite from '@/components/AvisoLimite'
 
 const inter = Inter({ subsets: ['latin'] })
 
@@ -24,6 +26,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               {children}
             </main>
           </div>
+          <ConsentimientoModal />
+          <AvisoLimite />
         </AuthProvider>
         </NextAuthProvider>
       </body>

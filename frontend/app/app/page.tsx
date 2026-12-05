@@ -1,4 +1,5 @@
 'use client'
+import { authFetch } from '@/utils/api'
 
 import { useState, useEffect, useCallback } from 'react'
 import { useDebateStore } from '@/store/useDebateStore'
@@ -92,7 +93,7 @@ export default function AppPage() {
     if (!texto.trim() || texto.trim().length < 20) return
     setPaso('cargando_contexto')
     try {
-      const res = await fetch(`${API}/idea/contextualizar`, {
+      const res = await authFetch(`${API}/idea/contextualizar`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idea_texto: texto, pais }),

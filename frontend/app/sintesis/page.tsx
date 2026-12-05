@@ -1,4 +1,5 @@
 'use client'
+import AvisoIA from '@/components/AvisoIA'
 
 import { useEffect } from 'react'
 import { useRouter } from 'next/navigation'
@@ -104,6 +105,7 @@ export default function SintesisPage() {
 
   return (
     <main className="max-w-4xl mx-auto px-4 py-8 space-y-8 pt-16 md:pt-8">
+      <AvisoIA />
 
       {/* Barra de navegación */}
       <div className="flex items-center justify-between">

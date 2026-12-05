@@ -1,4 +1,5 @@
 'use client'
+import { authFetch, sesionSimli } from '@/utils/api'
 
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { useExplorarStore, type PerfilSintetico } from '@/store/useExplorarStore'
@@ -7,7 +8,8 @@ import { MicPreviewModal } from '@/components/MicPreviewModal'
 import { MicAudioBar } from '@/components/MicAudioBar'
 import { SIMLI_FACES_F, SIMLI_FACES_M, pickRandom } from '@/utils/simliFaces'
 
-const SIMLI_KEY = process.env.NEXT_PUBLIC_SIMLI_API_KEY ?? ''
+// La clave de Simli vive solo en el back-end; aquí solo se decide si usar avatares.
+const SIMLI_ACTIVO = process.env.NEXT_PUBLIC_SIMLI_ACTIVO !== 'false'
 
 const SIMLI_FACE_FEMENINO  = pickRandom(SIMLI_FACES_F)
 const SIMLI_FACE_MASCULINO = pickRandom(SIMLI_FACES_M)
@@ -102,7 +104,7 @@ function reproducir(
 // Lanza TTS en paralelo al procesamiento — la promesa resuelve con wav_base64
 async function pedirTTS(texto: string, genero: string): Promise<{ wav: string | null; pcm: string | null }> {
   try {
-    const r = await fetch(`${API}/tts`, {
+    const r = await authFetch(`${API}/tts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ texto, genero }),
@@ -177,25 +179,19 @@ export default function LlamadaExploracion({
 
   // Simli v3 — generar session token, luego conectar
   useEffect(() => {
-    if (!SIMLI_KEY || typeof window === 'undefined') return
+    if (!SIMLI_ACTIVO || typeof window === 'undefined') return
     if (!simliVideoRef.current || !simliAudioRef.current) return
     let destroyed = false
     async function initSimli() {
       try {
-        const { SimliClient, generateSimliSessionToken, generateIceServers } = await import('simli-client')
+        const { SimliClient } = await import('simli-client')
         if (destroyed) return
         const faceId = (perfil as PerfilSintetico & { simli_face_id?: string }).simli_face_id
           ?? (perfil.genero === 'masculino' ? SIMLI_FACE_MASCULINO : SIMLI_FACE_FEMENINO)
 
         // 1. Generar session token
-        const { session_token } = await generateSimliSessionToken({
-          apiKey: SIMLI_KEY,
-          config: { faceId, handleSilence: true, maxSessionLength: 600, maxIdleTime: 120 },
-        })
-        if (destroyed) return
-
-        // 2. Obtener ICE servers
-        const iceServers = await generateIceServers(SIMLI_KEY)
+        // El back-end pide a Simli el token temporal y los servidores ICE
+        const { session_token, ice_servers: iceServers } = await sesionSimli(faceId, 600, 120)
         if (destroyed) return
 
         // 3. Crear cliente y conectar
@@ -244,7 +240,7 @@ export default function LlamadaExploracion({
     try {
       const histActual = [...historial, { rol: 'emprendedor' as const, contenido: texto }]
 
-      const res = await fetch(`${API}/explorar/conversar`, {
+      const res = await authFetch(`${API}/explorar/conversar`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -402,7 +398,7 @@ export default function LlamadaExploracion({
               ? <span className="bg-green-700/80 text-green-200 text-xs px-2 py-0.5 rounded-full">Simli ✓</span>
               : simliError
               ? <span className="bg-red-800/80 text-red-200 text-xs px-2 py-0.5 rounded-full" title={simliError}>Simli ✗</span>
-              : SIMLI_KEY
+              : SIMLI_ACTIVO
               ? <span className="bg-yellow-800/80 text-yellow-200 text-xs px-2 py-0.5 rounded-full">Simli...</span>
               : <span className="bg-gray-700/80 text-gray-400 text-xs px-2 py-0.5 rounded-full">Sin key</span>
             }

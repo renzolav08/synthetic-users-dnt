@@ -20,3 +20,19 @@ services:
         value: "false"
       - key: OPENAI_API_KEY
         sync: false
+      - key: JWT_SECRET          # copia el mismo valor en Vercel
+        sync: false
+      - key: FRONTEND_ORIGINS
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: SIMLI_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+      - key: VERSION_AVISO_PRIVACIDAD
+        value: 1.0-2026-12

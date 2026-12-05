@@ -1,31 +1,36 @@
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, Any
 
 
 class EncuestaInput(BaseModel):
-    session_id: str
-    utilidad: int
-    calidad_argumentos: int
-    relevancia_contexto: int
-    intencion_reuso: int
-    confianza_recomendacion: int
-    comentario: Optional[str] = ""
+    session_id: str = Field(max_length=100)
+    utilidad: int = Field(ge=1, le=5)
+    calidad_argumentos: int = Field(ge=1, le=5)
+    relevancia_contexto: int = Field(ge=1, le=5)
+    intencion_reuso: int = Field(ge=1, le=5)
+    confianza_recomendacion: int = Field(ge=1, le=5)
+    comentario: Optional[str] = Field(default="", max_length=2000)
 
 # ── Entrada del sistema ───────────────────────────────────────────────────────
+# Límites de tamaño en toda entrada que llega al LLM: contienen el costo por
+# petición y la superficie de prompt injection (RF-SEG-12, RNF-SEG-15).
+MAX_IDEA = 4000
+MAX_PREGUNTA = 2000
+
 class IdeaInput(BaseModel):
-    idea_texto: str
-    team_id: Optional[str] = None
+    idea_texto: str = Field(min_length=1, max_length=MAX_IDEA)
+    team_id: Optional[str] = Field(default=None, max_length=100)
     insights_exploracion: Optional[dict] = None
-    supuestos_evaluados: Optional[list] = None
-    pais: Optional[str] = None  # país explícito del emprendedor
-    ciudad: Optional[str] = None  # ciudad/distrito explícito del emprendedor
-    contexto_extra: Optional[str] = None  # respuestas a preguntas de contextualización
+    supuestos_evaluados: Optional[list] = Field(default=None, max_length=40)
+    pais: Optional[str] = Field(default=None, max_length=60)  # país explícito del emprendedor
+    ciudad: Optional[str] = Field(default=None, max_length=80)  # ciudad/distrito explícito del emprendedor
+    contexto_extra: Optional[str] = Field(default=None, max_length=MAX_PREGUNTA)  # respuestas a preguntas de contextualización
 
 
 # ── Contextualización inicial de la idea (ciudad + preguntas de delimitación) ──
 class ContextualizacionInput(BaseModel):
-    idea_texto: str
-    pais: Optional[str] = None
+    idea_texto: str = Field(min_length=1, max_length=MAX_IDEA)
+    pais: Optional[str] = Field(default=None, max_length=60)
 
 class PreguntaContexto(BaseModel):
     id: str
@@ -38,12 +43,12 @@ class ContextualizacionDetectada(BaseModel):
 
 
 class ReplicaInput(BaseModel):
-    idea_texto: str
-    replica_usuario: str
-    perfiles: list
+    idea_texto: str = Field(min_length=1, max_length=MAX_IDEA)
+    replica_usuario: str = Field(min_length=1, max_length=MAX_PREGUNTA)
+    perfiles: list = Field(max_length=12)
     contexto: dict
-    argumentos_previos: list
-    session_id: Optional[str] = None
+    argumentos_previos: list = Field(max_length=60)
+    session_id: Optional[str] = Field(default=None, max_length=100)
 
 # ── Contexto detectado por el Nodo 1 ─────────────────────────────────────────
 class AgenteConfig(BaseModel):
@@ -141,16 +146,16 @@ class PerfilSintetico(BaseModel):
 
 # Nodo 2 — Conversación
 class MensajeConversacion(BaseModel):
-    rol: str        # "emprendedor" | "perfil"
-    contenido: str
+    rol: str = Field(max_length=20)        # "emprendedor" | "perfil"
+    contenido: str = Field(max_length=6000)
 
 class ConversacionInput(BaseModel):
     perfil: PerfilSintetico
-    idea_texto: str
-    historial: list[MensajeConversacion]
-    pregunta: str
-    supuestos_activos: Optional[list] = None
-    session_id: Optional[str] = None  # para memoria vectorial y RAG
+    idea_texto: str = Field(min_length=1, max_length=MAX_IDEA)
+    historial: list[MensajeConversacion] = Field(max_length=80)
+    pregunta: str = Field(min_length=1, max_length=MAX_PREGUNTA)
+    supuestos_activos: Optional[list] = Field(default=None, max_length=40)
+    session_id: Optional[str] = Field(default=None, max_length=100)  # para memoria vectorial y RAG
 
 class RespuestaConversacion(BaseModel):
     respuesta: str
@@ -158,10 +163,10 @@ class RespuestaConversacion(BaseModel):
 
 # Nodo 3 — Patrones
 class PatronesInput(BaseModel):
-    stakeholder_id: str
-    stakeholder_nombre: str
-    idea_texto: str
-    insights_por_perfil: list[dict]         # lista de insights JTBD de cada perfil
+    stakeholder_id: str = Field(max_length=100)
+    stakeholder_nombre: str = Field(max_length=200)
+    idea_texto: str = Field(min_length=1, max_length=MAX_IDEA)
+    insights_por_perfil: list[dict] = Field(max_length=10)         # lista de insights JTBD de cada perfil
 
 class PatronesDetectados(BaseModel):
     stakeholder_id: str
@@ -191,9 +196,9 @@ class ConversacionStakeholder(BaseModel):
 
 class SintesisInput(BaseModel):
     """Entrada para el endpoint de síntesis."""
-    idea_texto: str
-    conversaciones: list[ConversacionStakeholder]
-    supuestos: Optional[list] = None   # lista de Supuesto para evaluar contra la evidencia
+    idea_texto: str = Field(min_length=1, max_length=MAX_IDEA)
+    conversaciones: list[ConversacionStakeholder] = Field(max_length=12)
+    supuestos: Optional[list] = Field(default=None, max_length=40)   # lista de Supuesto para evaluar contra la evidencia
 
 class JobDetectado(BaseModel):
     stakeholder: str

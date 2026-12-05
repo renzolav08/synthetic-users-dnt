@@ -1,0 +1,53 @@
+# Respaldo diario de la base de datos de producción (RNF-SEG-08).
+# pg_dump completo (incluye pgvector), cifrado con AES-256 (gpg simétrico) y
+# guardado como artefacto del workflow durante 30 días.
+#
+# Secrets requeridos en GitHub → Settings → Secrets and variables → Actions:
+#   DATABASE_URL          cadena "External Database URL" de Render
+#   RESPALDO_PASSPHRASE   frase larga para cifrar el respaldo (guárdala fuera de GitHub)
+#
+# Restaurar:
+#   gpg --decrypt respaldo-AAAAMMDD.dump.gpg > respaldo.dump
+#   pg_restore --clean --if-exists --no-owner -d "$DATABASE_URL" respaldo.dump
+name: Respaldo diario
+
+on:
+  schedule:
+    - cron: "0 8 * * *"    # 03:00 Lima
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  respaldo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cliente de PostgreSQL 17
+        run: |
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
+      - name: pg_dump cifrado
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          RESPALDO_PASSPHRASE: ${{ secrets.RESPALDO_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_URL" || { echo "Falta el secret DATABASE_URL"; exit 1; }
+          test -n "$RESPALDO_PASSPHRASE" || { echo "Falta el secret RESPALDO_PASSPHRASE"; exit 1; }
+          archivo="respaldo-$(date -u +%Y%m%d).dump"
+          /usr/lib/postgresql/17/bin/pg_dump --format=custom --no-owner --dbname="$DATABASE_URL" --file="$archivo"
+          # Prueba de integridad: el dump debe poder listarse
+          /usr/lib/postgresql/17/bin/pg_restore --list "$archivo" > /dev/null
+          gpg --batch --yes --symmetric --cipher-algo AES256 \
+              --passphrase "$RESPALDO_PASSPHRASE" --output "$archivo.gpg" "$archivo"
+          rm "$archivo"
+          echo "ARCHIVO=$archivo.gpg" >> "$GITHUB_ENV"
+          ls -lh "$archivo.gpg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVO }}
+          path: ${{ env.ARCHIVO }}
+          retention-days: 30
+          if-no-files-found: error

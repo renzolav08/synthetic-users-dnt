@@ -1,3 +1,4 @@
+import { authFetch } from '@/utils/api'
 import { useRef, useState, useCallback } from 'react'
 
 const MIN_BLOB_SIZE = 6000
@@ -142,7 +143,7 @@ export function useMic({ apiUrl, onSend, onBeepStart, onBeepEnd, skipPreview = f
 
           let res: Response
           try {
-            res = await fetch(`${apiUrl}/transcribir`, {
+            res = await authFetch(`${apiUrl}/transcribir`, {
               method: 'POST',
               body: form,
               signal: controller.signal,

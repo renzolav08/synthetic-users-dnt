@@ -1,10 +1,25 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File
-from pydantic import BaseModel
-from fastapi.responses import StreamingResponse
-from fastapi.security import OAuth2PasswordRequestForm
-from fastapi import Depends
-from app.schemas import IdeaInput, ContextoDetectado, ConversacionInput, PatronesInput, SintesisInput, EncuestaInput, ReplicaInput, ContextualizacionInput
-from app.auth import authenticate_user, authenticate_user_async, create_access_token, hash_password
+"""
+API del sistema. Salvo /health y las rutas públicas de app.api.cuentas, todos
+los endpoints exigen un token válido (RF-SEG-03), comprueban el permiso del rol
+(RF-SEG-04) y, si llaman al LLM, el consentimiento vigente y los límites de uso.
+"""
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, Field
+from typing import Optional
+import asyncio
+import base64
+import csv
+import io
+import json
+import logging
+import os
+import uuid
+
+from app.schemas import (
+    IdeaInput, ContextoDetectado, ConversacionInput, PatronesInput, SintesisInput,
+    EncuestaInput, ReplicaInput, ContextualizacionInput, MAX_IDEA, MAX_PREGUNTA,
+)
 from app.services import (
     detectar_contexto,
     generar_contextualizacion,
@@ -22,75 +37,45 @@ from app.services import (
     get_session_tokens,
     generar_audio_tts,
 )
-from app.db import save_debate, get_debates, get_debate, save_encuesta
+from app import db
 from app.rag import indexar_documento, buscar_en_documentos, listar_documentos
 from app.services.debate_graph import debate_graph
-import base64
-import json
-import asyncio
-import uuid
+from app.security import config
+from app.security.archivos import extraer_texto, leer_limitado, nombre_seguro
+from app.security.deps import (
+    auditar, consumir_cuota_debate, exigir_sesion_propia, puede_ver_debate,
+    requiere, requiere_consentimiento, usuario_actual, usuario_llm,
+)
+from app.security.llm_guard import delimitar, detectar_inyeccion, neutralizar
+from app.security.ratelimit import limitador
+from app.security.roles import Permiso, Rol, tiene_permiso
+from app.api.cuentas import router as router_cuentas
 
 router = APIRouter()
+router.include_router(router_cuentas)
+
+logger = logging.getLogger("api")
+
+USUARIO_LLM = Depends(usuario_llm())
 
 
-@router.post("/auth/login")
-async def login(form_data: OAuth2PasswordRequestForm = Depends()):
-    user = await authenticate_user_async(form_data.username, form_data.password)
-    if not user:
-        raise HTTPException(status_code=401, detail="Email o contraseña incorrectos")
-    token = create_access_token({"sub": user["email"], "nombre": user["nombre"]})
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "nombre": user["nombre"],
-        "email": user["email"],
-    }
+def _sse(evento: dict) -> str:
+    return f"data: {json.dumps(evento, ensure_ascii=False)}\n\n"
 
 
-class RegisterInput(BaseModel):
-    email: str
-    password: str
-    nombre: str
-
-@router.post("/auth/register")
-async def register(data: RegisterInput):
-    from app.db import user_exists, create_user
-    from app.auth import USERS
-    if data.email in USERS or await user_exists(data.email):
-        raise HTTPException(status_code=409, detail="Ya existe una cuenta con ese correo")
-    if len(data.password) < 6:
-        raise HTTPException(status_code=400, detail="La contraseña debe tener al menos 6 caracteres")
-    if ' ' in data.password:
-        raise HTTPException(status_code=400, detail="La contraseña no puede contener espacios")
-    if not any(c.isupper() for c in data.password):
-        raise HTTPException(status_code=400, detail="La contraseña debe tener al menos una mayúscula")
-    if not any(c.isdigit() for c in data.password):
-        raise HTTPException(status_code=400, detail="La contraseña debe tener al menos un número")
-    hashed = hash_password(data.password)
-    await create_user(data.email, data.nombre, hashed)
-    token = create_access_token({"sub": data.email, "nombre": data.nombre})
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "nombre": data.nombre,
-        "email": data.email,
-    }
+async def _vigilar_inyeccion(request: Request, usuario: dict, *textos: Optional[str]):
+    """Registra los intentos de prompt injection (no bloquea: el texto se neutraliza)."""
+    hallazgos = [p for t in textos for p in detectar_inyeccion(t)]
+    if hallazgos:
+        await auditar(request, "posible_prompt_injection", "neutralizado",
+                      user_id=usuario["id"], detalle=f"{len(hallazgos)} patrón(es)")
 
 
-@router.post("/auth/verify")
-async def verify_token(token_data: dict):
-    from app.auth import get_current_user, oauth2_scheme
-    from jose import JWTError, jwt
-    from app.auth import SECRET_KEY, ALGORITHM, USERS
-    try:
-        payload = jwt.decode(token_data.get("token", ""), SECRET_KEY, algorithms=[ALGORITHM])
-        email = payload.get("sub")
-        user = USERS.get(email)
-        if not user:
-            raise HTTPException(status_code=401, detail="Token inválido")
-        return {"valid": True, "nombre": user["nombre"], "email": user["email"]}
-    except Exception:
-        raise HTTPException(status_code=401, detail="Token inválido o expirado")
+def _limpia_idea(idea: IdeaInput) -> IdeaInput:
+    return idea.model_copy(update={
+        "idea_texto": neutralizar(idea.idea_texto, MAX_IDEA),
+        "contexto_extra": neutralizar(idea.contexto_extra) if idea.contexto_extra else idea.contexto_extra,
+    })
 
 
 @router.get("/health")
@@ -98,146 +83,192 @@ async def health():
     return {"status": "ok"}
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Voz
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def usuario_voz(request: Request, usuario: dict = Depends(requiere(Permiso.CREAR_SESION))) -> dict:
+    """La voz se usa muchas veces por sesión: límite por minuto propio y sin cuota diaria."""
+    requiere_consentimiento(usuario)
+    ok, reintentar = limitador.permitir(f"voz:{usuario['id']}", 40, 60)
+    if not ok:
+        await auditar(request, "limite_excedido", "429", user_id=usuario["id"], detalle="voz")
+        raise HTTPException(status_code=429, detail=f"Demasiadas solicitudes de voz. Espera {reintentar} s.",
+                            headers={"Retry-After": str(reintentar)})
+    return usuario
+
+
 @router.post("/transcribir")
-async def endpoint_transcribir(file: UploadFile = File(...)):
-    """Transcribe audio usando Groq Whisper (gratis, sin créditos OpenAI)."""
-    import os
-    import asyncio
+async def endpoint_transcribir(file: UploadFile = File(...), usuario: dict = Depends(usuario_voz)):
+    """Transcribe audio usando Groq Whisper."""
     from groq import AsyncGroq
-    audio_bytes = await file.read()
+    audio_bytes = await leer_limitado(file, 10 * 1024 * 1024)
     if len(audio_bytes) < 200:
         return {"texto": ""}
+    tipo = (file.content_type or "audio/webm").split(";")[0]
+    if not tipo.startswith("audio/") and tipo != "video/webm":
+        raise HTTPException(status_code=400, detail="El archivo no es audio.")
 
     groq_client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
-    filename = file.filename or "audio.webm"
-    content_type = file.content_type or "audio/webm"
-
     try:
         response = await asyncio.wait_for(
             groq_client.audio.transcriptions.create(
                 model="whisper-large-v3-turbo",
-                file=(filename, audio_bytes, content_type),
+                file=(nombre_seguro(file.filename or "audio.webm"), audio_bytes, tipo),
                 language="es",
                 prompt="Transcripción exacta en español. El usuario habla directamente al micrófono sobre ideas de negocio.",
                 temperature=0.0,
             ),
-            timeout=45.0
+            timeout=45.0,
         )
         return {"texto": response.text}
     except asyncio.TimeoutError:
-        raise HTTPException(status_code=504, detail="Transcripción tardó demasiado")
+        raise HTTPException(status_code=504, detail="La transcripción tardó demasiado.")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error de transcripción: {str(e)}")
+        logger.error("Error de transcripción: %s", type(e).__name__)
+        raise HTTPException(status_code=502, detail="No se pudo transcribir el audio. Intenta de nuevo.")
+
+
+class TTSInput(BaseModel):
+    texto: str = Field(default="", max_length=3000)
+    genero: str = Field(default="masculino", max_length=20)
 
 
 @router.post("/tts")
-async def endpoint_tts(body: dict):
-    """
-    Convierte texto a PCM16 mono 16 kHz para Simli.
-    Body: { "texto": "...", "genero": "masculino|femenino" }
-    """
-    texto = body.get("texto", "")
-    genero = body.get("genero", "masculino")
-    if not texto:
+async def endpoint_tts(body: TTSInput, usuario: dict = Depends(usuario_voz)):
+    """Convierte texto a PCM16 mono 16 kHz para Simli."""
+    if not body.texto:
         return {"audio_base64": "", "sample_rate": 16000}
-
-    voz_map = {"femenino": "shimmer", "masculino": "onyx"}
-    voz = voz_map.get(genero, "alloy")
-
-    pcm, wav = await generar_audio_tts(texto, voz)
+    voz = {"femenino": "shimmer", "masculino": "onyx"}.get(body.genero, "alloy")
+    pcm, wav = await generar_audio_tts(body.texto, voz)
     return {
-        "audio_base64": base64.b64encode(pcm).decode(),  # PCM16 16kHz para Simli
-        "wav_base64": base64.b64encode(wav).decode(),    # WAV 16kHz para reproducción directa
+        "audio_base64": base64.b64encode(pcm).decode(),
+        "wav_base64": base64.b64encode(wav).decode(),
         "sample_rate": 16000,
         "format": "pcm16",
     }
 
 
+class SimliSesionInput(BaseModel):
+    faceId: str = Field(pattern=r"^[0-9a-fA-F-]{8,64}$")
+    maxSessionLength: int = Field(default=600, ge=30, le=1800)
+    maxIdleTime: int = Field(default=120, ge=10, le=600)
+
+
+@router.post("/simli/sesion")
+async def simli_sesion(body: SimliSesionInput, usuario: dict = Depends(usuario_voz)):
+    """
+    H11: la clave de Simli ya no viaja al navegador. El back-end pide a Simli
+    un token de sesión temporal y los servidores ICE; solo eso llega al cliente.
+    """
+    import httpx
+    clave = os.getenv("SIMLI_API_KEY", "")
+    if not clave:
+        raise HTTPException(status_code=503, detail="Avatares no configurados.")
+    cabeceras = {"Content-Type": "application/json", "x-simli-api-key": clave}
+    try:
+        async with httpx.AsyncClient(timeout=10) as cliente:
+            r = await cliente.post(
+                "https://api.simli.ai/compose/token",
+                headers=cabeceras,
+                json={"faceId": body.faceId, "handleSilence": True,
+                      "maxSessionLength": body.maxSessionLength, "maxIdleTime": body.maxIdleTime},
+            )
+            if r.status_code >= 300:
+                raise ValueError(f"Simli token {r.status_code}")
+            token = r.json().get("session_token")
+            if not token:
+                raise ValueError("Simli sin token")
+            ice = [{"urls": ["stun:stun.l.google.com:19302"]}]
+            try:
+                ri = await cliente.get("https://api.simli.ai/compose/ice", headers=cabeceras)
+                if ri.status_code < 300 and ri.json():
+                    ice = ri.json()
+            except Exception:
+                pass
+        return {"session_token": token, "ice_servers": ice}
+    except Exception as e:
+        logger.error("No se pudo crear sesión Simli: %s", type(e).__name__)
+        raise HTTPException(status_code=502, detail="No se pudo iniciar el avatar.")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Pipeline del debate
+# ══════════════════════════════════════════════════════════════════════════════
+
 @router.post("/analizar-contexto", response_model=ContextoDetectado)
-async def analizar_contexto(idea: IdeaInput):
+async def analizar_contexto(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
     """Nodo 1: detecta el contexto de la idea."""
-    return await detectar_contexto(idea.idea_texto)
+    await _vigilar_inyeccion(request, usuario, idea.idea_texto)
+    return await detectar_contexto(_limpia_idea(idea).idea_texto)
 
 
 @router.post("/buscar-contexto-web")
-async def buscar_web(idea: IdeaInput):
+async def buscar_web(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
     """Nodo 2: enriquece el contexto con búsqueda web real."""
-    contexto = await detectar_contexto(idea.idea_texto)
+    await _vigilar_inyeccion(request, usuario, idea.idea_texto)
+    contexto = await detectar_contexto(_limpia_idea(idea).idea_texto)
     datos_web = await buscar_contexto_web(contexto)
     return {"contexto": contexto, "datos_web": datos_web}
 
 
 @router.post("/generar-perfiles")
-async def generar_perfiles(idea: IdeaInput):
+async def generar_perfiles(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
     """Nodos 1+2+3: detecta contexto, busca web y genera perfiles."""
-    contexto = await detectar_contexto(idea.idea_texto)
+    await _vigilar_inyeccion(request, usuario, idea.idea_texto)
+    contexto = await detectar_contexto(_limpia_idea(idea).idea_texto)
     datos_web = await buscar_contexto_web(contexto)
     perfiles = await generar_todos_los_perfiles(contexto, datos_web)
-    return {
-        "contexto": contexto,
-        "datos_web": datos_web,
-        "perfiles": perfiles,
-        "total_agentes": len(perfiles)
-    }
+    return {"contexto": contexto, "datos_web": datos_web, "perfiles": perfiles,
+            "total_agentes": len(perfiles)}
 
 
 @router.post("/debate")
-async def debate_completo(idea: IdeaInput):
-    """Nodos 1+2+3+4: pipeline hasta el debate adversarial."""
+async def debate_completo(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
+    """Nodos 1+2+3+4: pipeline hasta el debate adversarial (sin streaming)."""
+    await consumir_cuota_debate(request, usuario)
+    await _vigilar_inyeccion(request, usuario, idea.idea_texto)
+    idea = _limpia_idea(idea)
     contexto = await detectar_contexto(idea.idea_texto)
     datos_web = await buscar_contexto_web(contexto)
     perfiles = await generar_todos_los_perfiles(contexto, datos_web)
-    argumentos = await ejecutar_debate(
-        perfiles, idea.idea_texto, contexto, idea.insights_exploracion
-    )
-    return {
-        "contexto": contexto,
-        "perfiles": perfiles,
-        "debate": argumentos,
-        "total_agentes": len(argumentos)
-    }
+    argumentos = await ejecutar_debate(perfiles, idea.idea_texto, contexto, idea.insights_exploracion)
+    return {"contexto": contexto, "perfiles": perfiles, "debate": argumentos,
+            "total_agentes": len(argumentos)}
 
 
 @router.post("/evaluar")
-async def evaluar_idea(idea: IdeaInput):
-    """
-    Pipeline COMPLETO — Nodos 1+2+3+4+5.
-    Acepta insights_exploracion opcionales para enriquecer el debate.
-    """
-    contexto  = await detectar_contexto(idea.idea_texto)
+async def evaluar_idea(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
+    """Pipeline COMPLETO sin streaming — Nodos 1 a 5."""
+    await consumir_cuota_debate(request, usuario)
+    await _vigilar_inyeccion(request, usuario, idea.idea_texto)
+    idea = _limpia_idea(idea)
+    contexto = await detectar_contexto(idea.idea_texto)
     datos_web = await buscar_contexto_web(contexto)
-    perfiles  = await generar_todos_los_perfiles(contexto, datos_web)
-    argumentos = await ejecutar_debate(
-        perfiles, idea.idea_texto, contexto, idea.insights_exploracion
-    )
+    perfiles = await generar_todos_los_perfiles(contexto, datos_web)
+    argumentos = await ejecutar_debate(perfiles, idea.idea_texto, contexto, idea.insights_exploracion)
     consenso = await generar_consenso(argumentos, idea.idea_texto, contexto)
-
-    return {
-        "idea": idea.idea_texto,
-        "contexto": contexto,
-        "debate": argumentos,
-        "arbol_argumentos": consenso,
-        "total_agentes": len(argumentos)
-    }
+    return {"idea": idea.idea_texto, "contexto": contexto, "debate": argumentos,
+            "arbol_argumentos": consenso, "total_agentes": len(argumentos)}
 
 
 @router.post("/evaluar-stream")
-async def evaluar_stream(idea: IdeaInput):
+async def evaluar_stream(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
     """
-    Pipeline completo con streaming SSE usando LangGraph StateGraph.
-
-    El grafo ejecuta los nodos secuencialmente:
+    Pipeline completo con streaming SSE usando LangGraph StateGraph:
       detectar_contexto → buscar_web → generar_perfiles
-        → debate_agente_0 → ... → debate_agente_N → generar_consenso
-
-    Cada nodo del grafo emite un evento SSE al frontend en cuanto termina,
-    manteniendo la experiencia de tiempo real.
-    LangSmith (si LANGCHAIN_API_KEY está configurado) traza cada nodo.
+        → debate_agente_0 … debate_agente_N → generar_consenso
     """
-    async def generar():
-        session_id = str(uuid.uuid4())
-        yield f"data: {json.dumps({'tipo': 'session_id', 'session_id': session_id})}\n\n"
+    await consumir_cuota_debate(request, usuario)
+    await _vigilar_inyeccion(request, usuario, idea.idea_texto, idea.contexto_extra)
+    idea_original = idea.idea_texto
+    idea = _limpia_idea(idea)
+    session_id = str(uuid.uuid4())
+    await db.registrar_sesion(session_id, usuario["id"], "debate")
+    user_id = usuario["id"]
 
+    async def generar():
+        yield _sse({"tipo": "session_id", "session_id": session_id})
         state_input = {
             "idea_texto": idea.idea_texto,
             "pais": idea.pais,
@@ -246,358 +277,340 @@ async def evaluar_stream(idea: IdeaInput):
             "insights_exploracion": idea.insights_exploracion,
             "argumentos": [],
         }
-
         argumentos_acumulados = []
         contexto_final = None
+        try:
+            async for chunk in debate_graph.astream(state_input):
+                for _node_name, node_output in chunk.items():
+                    fase = node_output.get("fase_actual", "")
+                    if fase == "contexto":
+                        contexto_final = node_output["contexto"]
+                        yield _sse({"tipo": "contexto", "data": contexto_final})
+                    elif fase == "datos_web":
+                        yield _sse({"tipo": "datos_web", "data": node_output["datos_web"]})
+                    elif fase == "perfiles_listos":
+                        yield _sse({"tipo": "perfiles_listos", "total": len(node_output.get("perfiles") or [])})
+                    elif fase.startswith("argumento_") and not fase.endswith("_skip"):
+                        for arg in node_output.get("argumentos") or []:
+                            argumentos_acumulados.append(arg)
+                            yield _sse({"tipo": "argumento", "data": arg})
+                    elif fase == "consenso":
+                        consenso = node_output["consenso"]
+                        yield _sse({"tipo": "consenso", "data": consenso})
+                        try:
+                            tokens = get_session_tokens(session_id)
+                            await db.save_debate(
+                                session_id=session_id,
+                                idea_texto=idea_original,
+                                contexto=contexto_final or {},
+                                argumentos=argumentos_acumulados,
+                                arbol=consenso,
+                                tokens_in=tokens["tokens_in"],
+                                tokens_out=tokens["tokens_out"],
+                                user_id=user_id,
+                            )
+                        except Exception as e:
+                            logger.error("No se pudo guardar el debate: %s", type(e).__name__)
+        except Exception as e:
+            logger.error("Fallo en el grafo del debate: %s", type(e).__name__, exc_info=e)
+            yield _sse({"tipo": "error", "mensaje": "El debate se interrumpió por un error interno. Intenta de nuevo."})
+        yield _sse({"tipo": "fin"})
 
-        # ── Iterar sobre los chunks del grafo (un chunk por nodo completado) ──
-        async for chunk in debate_graph.astream(state_input):
-            for node_name, node_output in chunk.items():
-                fase = node_output.get("fase_actual", "")
-
-                if fase == "contexto":
-                    contexto_final = node_output["contexto"]
-                    yield f"data: {json.dumps({'tipo': 'contexto', 'data': contexto_final})}\n\n"
-
-                elif fase == "datos_web":
-                    yield f"data: {json.dumps({'tipo': 'datos_web', 'data': node_output['datos_web']})}\n\n"
-
-                elif fase == "perfiles_listos":
-                    total = len(node_output.get("perfiles") or [])
-                    yield f"data: {json.dumps({'tipo': 'perfiles_listos', 'total': total})}\n\n"
-
-                elif fase.startswith("argumento_") and not fase.endswith("_skip"):
-                    nuevos = node_output.get("argumentos") or []
-                    for arg in nuevos:
-                        argumentos_acumulados.append(arg)
-                        yield f"data: {json.dumps({'tipo': 'argumento', 'data': arg})}\n\n"
-
-                elif fase == "consenso":
-                    consenso = node_output["consenso"]
-                    yield f"data: {json.dumps({'tipo': 'consenso', 'data': consenso})}\n\n"
-
-                    # Guardar en DB tras el consenso
-                    try:
-                        from app.schemas import ContextoDetectado as CD
-                        tokens = get_session_tokens(session_id)
-                        await save_debate(
-                            session_id=session_id,
-                            idea_texto=idea.idea_texto,
-                            contexto=contexto_final or {},
-                            argumentos=argumentos_acumulados,
-                            arbol=consenso,
-                            tokens_in=tokens["tokens_in"],
-                            tokens_out=tokens["tokens_out"],
-                        )
-                    except Exception:
-                        pass
-
-        yield f"data: {json.dumps({'tipo': 'fin'})}\n\n"
-
-    return StreamingResponse(
-        generar(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no"
-        }
-    )
+    return StreamingResponse(generar(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# SUPUESTOS RIESGOSOS — Testing Business Ideas
+# Supuestos riesgosos — Testing Business Ideas
 # ══════════════════════════════════════════════════════════════════════════════
 
 @router.post("/supuestos")
-async def endpoint_detectar_supuestos(idea: IdeaInput):
-    """
-    Extrae los supuestos riesgosos implícitos en la idea del emprendedor.
-    Basado en Testing Business Ideas (Bland & Osterwalder).
-    Clasifica por tipo: deseabilidad, factibilidad, viabilidad, adaptabilidad.
-    Prioriza por nivel de riesgo: alto, medio, bajo.
-    """
-    resultado = await detectar_supuestos(idea.idea_texto)
-    return resultado
+async def endpoint_detectar_supuestos(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
+    """Extrae los supuestos riesgosos implícitos en la idea (deseabilidad, factibilidad, viabilidad, adaptabilidad)."""
+    await _vigilar_inyeccion(request, usuario, idea.idea_texto)
+    return await detectar_supuestos(_limpia_idea(idea).idea_texto)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# FASE DE EXPLORACIÓN — Endpoints
+# Fase de exploración
 # ══════════════════════════════════════════════════════════════════════════════
 
 @router.post("/idea/contextualizar")
-async def endpoint_contextualizar_idea(body: ContextualizacionInput):
-    """
-    Se llama justo después de que el emprendedor manda la idea, antes de detectar
-    stakeholders. Devuelve la ciudad detectada (si la idea ya la menciona) y hasta
-    3 preguntas cortas para delimitar la idea cuando falta contexto clave.
-    """
-    resultado = await generar_contextualizacion(body.idea_texto, pais=body.pais)
-    return resultado
+async def endpoint_contextualizar_idea(body: ContextualizacionInput, request: Request,
+                                       usuario: dict = USUARIO_LLM):
+    """Ciudad detectada y hasta 3 preguntas para delimitar la idea."""
+    await _vigilar_inyeccion(request, usuario, body.idea_texto)
+    return await generar_contextualizacion(neutralizar(body.idea_texto, MAX_IDEA), pais=body.pais)
 
 
 @router.post("/explorar/stakeholders")
-async def endpoint_detectar_stakeholders(idea: IdeaInput):
-    """
-    Nodo 0 — Detección de stakeholders.
-    Dado el texto de una idea, devuelve los stakeholders clave con quienes
-    el emprendedor debería conversar, ordenados por relevancia.
-    """
-    resultado = await detectar_stakeholders(
-        idea.idea_texto, pais_sugerido=idea.pais,
-        ciudad=idea.ciudad, contexto_extra=idea.contexto_extra,
+async def endpoint_detectar_stakeholders(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
+    """Nodo 0 — stakeholders derivados del mapeo SIPOC."""
+    await _vigilar_inyeccion(request, usuario, idea.idea_texto, idea.contexto_extra)
+    idea = _limpia_idea(idea)
+    return await detectar_stakeholders(
+        idea.idea_texto, pais_sugerido=idea.pais, ciudad=idea.ciudad, contexto_extra=idea.contexto_extra,
     )
-    return resultado
+
+
+class StakeholderEntrada(BaseModel):
+    id: str = Field(max_length=100)
+    nombre: str = Field(max_length=200)
+    descripcion: str = Field(default="", max_length=1000)
+    tipo: str = Field(default="", max_length=60)
+    relevancia: str = Field(default="", max_length=60)
+    preguntas_clave: list[str] = Field(default_factory=list, max_length=10)
+
+    model_config = {"extra": "allow"}
+
+
+class PerfilesStakeholderInput(BaseModel):
+    idea_texto: str = Field(min_length=1, max_length=MAX_IDEA)
+    stakeholder: StakeholderEntrada
+    sector: str = Field(max_length=200)
+    pais: str = Field(max_length=60)
+    cantidad: int = Field(default=4, ge=1, le=5)
+    ciudad: Optional[str] = Field(default=None, max_length=80)
+
+
+async def _perfiles_de_stakeholder(body: PerfilesStakeholderInput):
+    from app.schemas import Stakeholder
+    stakeholder = Stakeholder(**body.stakeholder.model_dump())
+
+    class _Ctx:
+        sector = body.sector
+        pais = body.pais
+        region = body.ciudad
+        usuarios_objetivo = stakeholder.nombre
+        modelo_negocio = ""
+
+    datos_web = await buscar_contexto_web(_Ctx())
+    perfiles = await generar_perfiles_stakeholder(
+        stakeholder=stakeholder,
+        idea_texto=neutralizar(body.idea_texto, MAX_IDEA),
+        sector=body.sector,
+        pais=body.pais,
+        datos_web=datos_web,
+        cantidad=body.cantidad,
+        ciudad=body.ciudad,
+    )
+    return stakeholder, datos_web, perfiles
 
 
 @router.post("/explorar/perfiles-stakeholder")
-async def endpoint_perfiles_stakeholder(body: dict):
-    """
-    Nodo 1 — Generación de múltiples perfiles por stakeholder.
-    Recibe: idea_texto, stakeholder (objeto), sector, pais, cantidad (3-5).
-    Devuelve: lista de perfiles Innogyzer distintos para ese stakeholder.
-
-    Body esperado:
-    {
-      "idea_texto": "...",
-      "stakeholder": { id, nombre, descripcion, tipo, relevancia, preguntas_clave },
-      "sector": "...",
-      "pais": "...",
-      "cantidad": 4
-    }
-    """
-    from app.schemas import Stakeholder
-
-    stakeholder = Stakeholder(**body["stakeholder"])
-    ciudad = body.get("ciudad")
-    datos_web = await buscar_contexto_web(
-        type("Ctx", (), {
-            "sector": body["sector"],
-            "pais": body["pais"],
-            "region": ciudad,
-            "usuarios_objetivo": stakeholder.nombre,
-            "modelo_negocio": "",
-        })()
-    )
-    perfiles = await generar_perfiles_stakeholder(
-        stakeholder=stakeholder,
-        idea_texto=body["idea_texto"],
-        sector=body["sector"],
-        pais=body["pais"],
-        datos_web=datos_web,
-        cantidad=body.get("cantidad", 4),
-        ciudad=ciudad,
-    )
+async def endpoint_perfiles_stakeholder(body: PerfilesStakeholderInput, request: Request,
+                                        usuario: dict = USUARIO_LLM):
+    """Nodo 1 — perfiles Innogyzer distintos para un stakeholder."""
+    await _vigilar_inyeccion(request, usuario, body.idea_texto)
+    stakeholder, _datos_web, perfiles = await _perfiles_de_stakeholder(body)
     return {"stakeholder": stakeholder, "perfiles": perfiles, "total": len(perfiles)}
 
 
+@router.post("/explorar/pipeline-stakeholder")
+async def endpoint_pipeline_stakeholder(body: PerfilesStakeholderInput, request: Request,
+                                        usuario: dict = USUARIO_LLM):
+    """Detección → perfiles, listos para conversar."""
+    await _vigilar_inyeccion(request, usuario, body.idea_texto)
+    stakeholder, datos_web, perfiles = await _perfiles_de_stakeholder(body)
+    return {"stakeholder": stakeholder, "datos_web": datos_web, "perfiles": perfiles,
+            "total_perfiles": len(perfiles), "preguntas_sugeridas": stakeholder.preguntas_clave}
+
+
 @router.post("/explorar/conversar")
-async def endpoint_conversar(conv: ConversacionInput):
-    """
-    Nodo 2 — Conversación con un perfil sintético.
-    El emprendedor envía una pregunta; el perfil responde en rol.
-    Cuando hay historial suficiente (≥4 mensajes), también devuelve insights JTBD.
+async def endpoint_conversar(conv: ConversacionInput, request: Request, usuario: dict = USUARIO_LLM):
+    """Nodo 2 — conversación con un perfil sintético (con memoria y RAG del propio usuario)."""
+    session_id = conv.session_id
+    await exigir_sesion_propia(request, session_id, usuario, "exploracion")
+    await _vigilar_inyeccion(request, usuario, conv.pregunta)
 
-    Body esperado:
-    {
-      "perfil": { ...PerfilSintetico completo... },
-      "idea_texto": "...",
-      "historial": [ {"rol": "emprendedor"|"perfil", "contenido": "..."} ],
-      "pregunta": "¿Qué te genera más dudas de este servicio?"
-    }
-    """
-    session_id = getattr(conv, 'session_id', None)
-
-    # Enriquecer pregunta con contexto RAG si hay documentos indexados
-    pregunta_enriquecida = conv.pregunta
+    pregunta = neutralizar(conv.pregunta, MAX_PREGUNTA)
     if session_id:
-        fragmentos = await buscar_en_documentos(session_id, conv.pregunta, n=3)
+        fragmentos = await buscar_en_documentos(session_id, pregunta, n=3)
         if fragmentos:
             contexto_rag = "\n".join(f'[Doc: {f["nombre"]}] {f["texto"]}' for f in fragmentos)
-            pregunta_enriquecida = f"{conv.pregunta}\n\n[CONTEXTO DE DOCUMENTOS DEL EMPRENDEDOR]\n{contexto_rag}"
+            pregunta = f"{pregunta}\n\n{delimitar(contexto_rag, 'documentos subidos por el emprendedor')}"
 
-    resultado = await conversar_con_perfil(
+    return await conversar_con_perfil(
         perfil=conv.perfil.model_dump(),
-        idea_texto=conv.idea_texto,
+        idea_texto=neutralizar(conv.idea_texto, MAX_IDEA),
         historial=[m.model_dump() for m in conv.historial],
-        pregunta=pregunta_enriquecida,
-        supuestos_activos=conv.supuestos_activos if hasattr(conv, 'supuestos_activos') else None,
+        pregunta=pregunta,
+        supuestos_activos=conv.supuestos_activos,
         session_id=session_id,
     )
-    return resultado
 
 
 @router.post("/explorar/documento")
 async def subir_documento(
     session_id: str,
+    request: Request,
     file: UploadFile = File(...),
+    usuario: dict = Depends(usuario_llm(Permiso.SUBIR_DOCUMENTOS)),
 ):
-    """Sube un documento (PDF o TXT) y lo indexa en ChromaDB para RAG."""
-    contenido = await file.read()
-    texto = ""
-
-    if file.filename and file.filename.lower().endswith(".pdf"):
-        try:
-            import io
-            from PyPDF2 import PdfReader
-            reader = PdfReader(io.BytesIO(contenido))
-            texto = "\n".join(p.extract_text() or "" for p in reader.pages)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Error al leer PDF: {e}")
-    else:
-        try:
-            texto = contenido.decode("utf-8", errors="ignore")
-        except Exception:
-            raise HTTPException(status_code=400, detail="Formato no soportado")
-
+    """Sube un PDF o TXT (validado) y lo indexa para RAG en la sesión del usuario."""
+    await exigir_sesion_propia(request, session_id, usuario, "exploracion")
+    datos = await leer_limitado(file)
+    nombre = nombre_seguro(file.filename)
+    texto = extraer_texto(nombre, datos)
     if not texto.strip():
-        raise HTTPException(status_code=400, detail="El documento está vacío o no se pudo extraer texto")
-
-    chunks = await indexar_documento(session_id, file.filename or "documento", texto)
-    return {"ok": True, "chunks_indexados": chunks, "nombre": file.filename}
+        raise HTTPException(status_code=400, detail="El documento está vacío o no se pudo extraer texto.")
+    await _vigilar_inyeccion(request, usuario, texto[:20000])
+    chunks = await indexar_documento(session_id, nombre, texto)
+    await auditar(request, "documento_subido", "ok", user_id=usuario["id"],
+                  detalle=f"{len(datos)} bytes, {chunks} fragmentos")
+    return {"ok": True, "chunks_indexados": chunks, "nombre": nombre}
 
 
 @router.get("/explorar/documentos")
-async def listar_docs(session_id: str):
-    """Lista los documentos indexados para una sesión."""
+async def listar_docs(session_id: str, request: Request,
+                      usuario: dict = Depends(requiere(Permiso.SUBIR_DOCUMENTOS))):
+    """Lista los documentos indexados en una sesión propia."""
+    await exigir_sesion_propia(request, session_id, usuario, "exploracion")
     return {"documentos": await listar_documentos(session_id)}
 
 
 @router.post("/explorar/patrones")
-async def endpoint_detectar_patrones(body: PatronesInput):
-    """
-    Nodo 3 — Detección de patrones por stakeholder.
-    Recibe los insights JTBD recolectados de múltiples perfiles del mismo stakeholder
-    y devuelve patrones comunes, divergencias y el job principal del segmento.
-
-    Body esperado:
-    {
-      "stakeholder_id": "padres_familia",
-      "stakeholder_nombre": "Padres de familia",
-      "idea_texto": "...",
-      "insights_por_perfil": [ {...jtbd...}, {...jtbd...} ]
-    }
-    """
-    resultado = await detectar_patrones(
+async def endpoint_detectar_patrones(body: PatronesInput, request: Request, usuario: dict = USUARIO_LLM):
+    """Nodo 3 — patrones comunes por stakeholder."""
+    return await detectar_patrones(
         stakeholder_id=body.stakeholder_id,
         stakeholder_nombre=body.stakeholder_nombre,
-        idea_texto=body.idea_texto,
-        insights_por_perfil=body.insights_por_perfil
-    )
-    return resultado
-
-
-@router.post("/explorar/pipeline-stakeholder")
-async def endpoint_pipeline_stakeholder(body: dict):
-    """
-    Pipeline completo de exploración para UN stakeholder (sin conversación):
-    Detección → Perfiles → (devuelve perfiles listos para conversar).
-
-    Body esperado:
-    {
-      "idea_texto": "...",
-      "stakeholder": { id, nombre, descripcion, tipo, relevancia, preguntas_clave },
-      "sector": "...",
-      "pais": "...",
-      "cantidad": 4
-    }
-    """
-    from app.schemas import Stakeholder
-
-    stakeholder = Stakeholder(**body["stakeholder"])
-    ciudad = body.get("ciudad")
-
-    # Construye un objeto mínimo compatible con buscar_contexto_web
-    class _Ctx:
-        sector = body["sector"]
-        pais = body["pais"]
-        region = ciudad
-        usuarios_objetivo = stakeholder.nombre
-        modelo_negocio = ""
-
-    datos_web = await buscar_contexto_web(_Ctx())
-
-    perfiles = await generar_perfiles_stakeholder(
-        stakeholder=stakeholder,
-        idea_texto=body["idea_texto"],
-        sector=body["sector"],
-        pais=body["pais"],
-        datos_web=datos_web,
-        cantidad=body.get("cantidad", 4),
-        ciudad=ciudad,
+        idea_texto=neutralizar(body.idea_texto, MAX_IDEA),
+        insights_por_perfil=body.insights_por_perfil,
     )
 
-    return {
-        "stakeholder": stakeholder,
-        "datos_web": datos_web,
-        "perfiles": perfiles,
-        "total_perfiles": len(perfiles),
-        "preguntas_sugeridas": stakeholder.preguntas_clave
-    }
 
-
-# ── Síntesis de exploración ───────────────────────────────────────────────────
 @router.post("/sintetizar-exploracion")
-async def endpoint_sintetizar_exploracion(body: SintesisInput):
-    """
-    Recibe el historial completo de todas las conversaciones de la sesión de exploración
-    y devuelve un informe de síntesis estructurado con:
-    - Jobs to Be Done por stakeholder
-    - Patrones y fricciones comunes
-    - Validación del problema
-    - Recomendación para el siguiente paso
-
-    Body esperado:
-    {
-      "idea_texto": "...",
-      "conversaciones": [
-        {
-          "stakeholder_id": "estudiantes",
-          "stakeholder_nombre": "Estudiantes universitarios",
-          "perfiles": [
-            {
-              "nombre": "Carlos Mendoza",
-              "variante_descripcion": "...",
-              "ocupacion": "...",
-              "historial": [{"rol": "emprendedor"|"perfil", "contenido": "..."}],
-              "insights_jtbd": {...}
-            }
-          ]
-        }
-      ]
-    }
-    """
-    sintesis = await sintetizar_exploracion(body)
-    return sintesis
+async def endpoint_sintetizar_exploracion(body: SintesisInput, request: Request, usuario: dict = USUARIO_LLM):
+    """Informe de síntesis (JTBD, patrones, validación del problema y siguiente paso)."""
+    await _vigilar_inyeccion(request, usuario, body.idea_texto)
+    body = body.model_copy(update={"idea_texto": neutralizar(body.idea_texto, MAX_IDEA)})
+    return await sintetizar_exploracion(body)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# HU-006 / TA-001 — Historial de debates
+# Historial — aislado por usuario (RF-SEG-05)
 # ══════════════════════════════════════════════════════════════════════════════
 
 @router.get("/historial")
-async def endpoint_historial(limit: int = 50):
-    """Lista los debates guardados, más reciente primero."""
-    debates = await get_debates(limit)
-    return {"debates": debates, "total": len(debates)}
+async def endpoint_historial(request: Request, limit: int = 50, alcance: str = "propias",
+                             usuario: dict = Depends(usuario_actual)):
+    """
+    alcance=propias (por defecto) | compartidas (mentor) | dnt (coordinador) | todas (admin/auditor)
+    """
+    limit = max(1, min(limit, 200))
+    rol = usuario["rol"]
+    if alcance == "propias" and tiene_permiso(rol, Permiso.VER_PROPIAS):
+        debates = await db.get_debates_usuario(usuario["id"], limit)
+    elif alcance == "compartidas" and tiene_permiso(rol, Permiso.VER_COMPARTIDAS):
+        debates = await db.get_debates_compartidos(usuario["id"], limit)
+    elif alcance == "dnt" and tiene_permiso(rol, Permiso.VER_DNT):
+        debates = await db.get_debates_por_roles([Rol.EMPRENDEDOR_DNT.value], limit)
+    elif alcance == "todas" and tiene_permiso(rol, Permiso.VER_TODAS):
+        debates = await db.get_debates_todos(limit)
+        await auditar(request, "historial_global", "ok", user_id=usuario["id"])
+    elif alcance == "propias" and tiene_permiso(rol, Permiso.VER_COMPARTIDAS):
+        debates = await db.get_debates_compartidos(usuario["id"], limit)
+    else:
+        await auditar(request, "acceso_denegado", "403", user_id=usuario["id"], detalle=f"historial alcance={alcance}")
+        raise HTTPException(status_code=403, detail="Tu rol no puede ver ese historial.")
+    return {"debates": debates, "total": len(debates), "alcance": alcance}
 
 
-@router.get("/historial/{session_id}")
-async def endpoint_debate_detalle(session_id: str):
-    """Devuelve el debate completo: argumentos, árbol, tokens."""
-    debate = await get_debate(session_id)
-    if not debate:
-        raise HTTPException(status_code=404, detail="Debate no encontrado")
+async def _debate_visible(session_id: str, request: Request, usuario: dict) -> dict:
+    debate = await db.get_debate(session_id)
+    if not debate or not await puede_ver_debate(usuario, debate):
+        if debate:
+            await auditar(request, "idor_bloqueado", "404", user_id=usuario["id"], recurso=f"debate:{session_id}")
+        raise HTTPException(status_code=404, detail="Debate no encontrado.")
     return debate
 
 
+@router.get("/historial/{session_id}")
+async def endpoint_debate_detalle(session_id: str, request: Request, usuario: dict = Depends(usuario_actual)):
+    """Debate completo (argumentos, árbol y tokens) si el usuario puede verlo."""
+    debate = await _debate_visible(session_id, request, usuario)
+    if debate.get("user_id") != usuario["id"]:
+        await auditar(request, "lectura_debate_ajeno", "ok", user_id=usuario["id"], recurso=f"debate:{session_id}")
+    return debate
+
+
+async def _debate_propio(session_id: str, request: Request, usuario: dict) -> dict:
+    debate = await db.get_debate(session_id)
+    es_admin = usuario["rol"] == Rol.ADMIN.value
+    if not debate or (debate.get("user_id") != usuario["id"] and not es_admin):
+        if debate:
+            await auditar(request, "idor_bloqueado", "404", user_id=usuario["id"], recurso=f"debate:{session_id}")
+        raise HTTPException(status_code=404, detail="Debate no encontrado.")
+    return debate
+
+
+@router.delete("/historial/{session_id}")
+async def endpoint_eliminar_debate(session_id: str, request: Request,
+                                   usuario: dict = Depends(requiere(Permiso.GESTIONAR_PROPIAS))):
+    await _debate_propio(session_id, request, usuario)
+    from app.vector_store import borrar_vectores_de_sesiones
+    await borrar_vectores_de_sesiones([session_id])
+    await db.eliminar_debate(session_id)
+    await auditar(request, "debate_eliminado", "ok", user_id=usuario["id"], recurso=f"debate:{session_id}")
+    return {"ok": True}
+
+
+@router.get("/historial/{session_id}/exportar")
+async def endpoint_exportar_debate(session_id: str, request: Request, formato: str = "json",
+                                   usuario: dict = Depends(requiere(Permiso.GESTIONAR_PROPIAS))):
+    debate = await _debate_propio(session_id, request, usuario)
+    await auditar(request, "debate_exportado", "ok", user_id=usuario["id"], recurso=f"debate:{session_id}")
+    if formato == "csv":
+        salida = io.StringIO()
+        w = csv.writer(salida)
+        w.writerow(["agente", "rol", "postura", "argumento"])
+        for a in debate.get("argumentos_json") or []:
+            w.writerow([_csv_seguro(a.get("agente_nombre", "")), _csv_seguro(a.get("agente_rol", "")),
+                        _csv_seguro(a.get("posicion", "")), _csv_seguro(a.get("argumento", ""))])
+        return Response(content=salida.getvalue(), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="debate-{session_id[:8]}.csv"'})
+    return Response(content=json.dumps(debate, ensure_ascii=False, indent=2, default=str),
+                    media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="debate-{session_id[:8]}.json"'})
+
+
+def _csv_seguro(valor) -> str:
+    """Evita inyección de fórmulas al abrir el CSV en Excel."""
+    v = str(valor or "")
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
+class CompartirInput(BaseModel):
+    email_mentor: str = Field(max_length=254)
+
+
+@router.post("/historial/{session_id}/compartir")
+async def endpoint_compartir(session_id: str, data: CompartirInput, request: Request,
+                             usuario: dict = Depends(requiere(Permiso.GESTIONAR_PROPIAS))):
+    """El dueño comparte un debate con una cuenta MENTOR (la única forma en que un mentor lo ve)."""
+    await _debate_propio(session_id, request, usuario)
+    mentor = await db.usuario_por_email(data.email_mentor.strip().lower())
+    if not mentor or mentor["rol"] != Rol.MENTOR.value:
+        raise HTTPException(status_code=404, detail="No existe un mentor con ese correo.")
+    await db.compartir_debate(session_id, mentor["id"])
+    await auditar(request, "debate_compartido", "ok", user_id=usuario["id"],
+                  recurso=f"debate:{session_id}", detalle=f"mentor={mentor['id']}")
+    return {"ok": True}
+
+
 # ══════════════════════════════════════════════════════════════════════════════
-# HU-009 — Encuesta de satisfacción post-debate
+# Encuesta de satisfacción post-debate
 # ══════════════════════════════════════════════════════════════════════════════
 
 @router.post("/encuesta")
-async def endpoint_encuesta(body: EncuestaInput):
-    """Guarda la encuesta de satisfacción (5 dimensiones Likert 1-5)."""
-    enc_id = await save_encuesta(
+async def endpoint_encuesta(body: EncuestaInput, request: Request,
+                            usuario: dict = Depends(requiere(Permiso.CREAR_SESION))):
+    """Guarda la encuesta (5 dimensiones Likert 1-5) de un debate propio."""
+    if await db.dueno_sesion(body.session_id) != usuario["id"]:
+        await auditar(request, "idor_bloqueado", "404", user_id=usuario["id"], recurso="encuesta")
+        raise HTTPException(status_code=404, detail="Debate no encontrado.")
+    enc_id = await db.save_encuesta(
         session_id=body.session_id,
         utilidad=body.utilidad,
         calidad_argumentos=body.calidad_argumentos,
@@ -605,15 +618,14 @@ async def endpoint_encuesta(body: EncuestaInput):
         intencion_reuso=body.intencion_reuso,
         confianza_recomendacion=body.confianza_recomendacion,
         comentario=body.comentario or "",
+        user_id=usuario["id"],
     )
     return {"ok": True, "encuesta_id": enc_id}
 
 
-# ── TA-002: consulta de tokens por sesión ────────────────────────────────────
 @router.get("/admin/tokens/{session_id}")
-async def endpoint_tokens(session_id: str):
-    """Devuelve el consumo de tokens de una sesión de debate."""
-    from app.services import get_session_tokens
+async def endpoint_tokens(session_id: str, usuario: dict = Depends(requiere(Permiso.PANEL_CONSUMO))):
+    """Consumo de tokens de una sesión de debate."""
     tokens = get_session_tokens(session_id)
     costo = (tokens["tokens_in"] * 0.0025 + tokens["tokens_out"] * 0.010) / 1000
     return {**tokens, "costo_estimado_usd": round(costo, 6)}
@@ -624,63 +636,68 @@ async def endpoint_tokens(session_id: str):
 # ══════════════════════════════════════════════════════════════════════════════
 
 @router.post("/debate/replica")
-async def endpoint_replica(body: ReplicaInput):
-    """
-    SSE stream: el usuario envía una réplica durante el debate.
-    Cada agente responde secuencialmente con streaming real.
-    """
+async def endpoint_replica(body: ReplicaInput, request: Request, usuario: dict = USUARIO_LLM):
+    """SSE: cada agente responde a la réplica del emprendedor."""
+    if body.session_id and await db.dueno_sesion(body.session_id) not in (None, usuario["id"]):
+        await auditar(request, "idor_bloqueado", "404", user_id=usuario["id"], recurso="replica")
+        raise HTTPException(status_code=404, detail="Sesión no encontrada.")
+    await _vigilar_inyeccion(request, usuario, body.replica_usuario)
+    replica = neutralizar(body.replica_usuario, MAX_PREGUNTA)
+    idea_texto = neutralizar(body.idea_texto, MAX_IDEA)
+
     async def generar():
         try:
             ctx = ContextoDetectado(**body.contexto)
-            # Responder un agente a la vez para streaming real
             for perfil in body.perfiles:
                 try:
                     resultados = await generar_replica_agentes(
                         perfiles=[perfil],
-                        idea_texto=body.idea_texto,
+                        idea_texto=idea_texto,
                         contexto=ctx,
-                        replica_usuario=body.replica_usuario,
+                        replica_usuario=replica,
                         argumentos_previos=body.argumentos_previos,
                         session_id=body.session_id,
                     )
                     if resultados:
-                        yield f"data: {json.dumps({'tipo': 'replica_agente', 'data': resultados[0]})}\n\n"
+                        yield _sse({"tipo": "replica_agente", "data": resultados[0]})
                 except Exception as e:
-                    yield f"data: {json.dumps({'tipo': 'replica_agente', 'data': {'agente_rol': perfil.get('rol','Agente'), 'argumento': f'[No pudo responder: {str(e)[:60]}]', 'posicion': 'neutral', 'agente_peso': perfil.get('peso', 0.2)}})}\n\n"
+                    logger.error("Réplica de agente falló: %s", type(e).__name__)
+                    yield _sse({"tipo": "replica_agente", "data": {
+                        "agente_rol": perfil.get("rol", "Agente") if isinstance(perfil, dict) else "Agente",
+                        "argumento": "[Este agente no pudo responder; intenta otra réplica.]",
+                        "posicion": "neutral",
+                        "agente_peso": perfil.get("peso", 0.2) if isinstance(perfil, dict) else 0.2,
+                    }})
         except Exception as e:
-            yield f"data: {json.dumps({'tipo': 'error', 'mensaje': str(e)})}\n\n"
-        yield f"data: {json.dumps({'tipo': 'fin_replica'})}\n\n"
+            logger.error("Réplica falló: %s", type(e).__name__)
+            yield _sse({"tipo": "error", "mensaje": "No se pudo procesar la réplica."})
+        yield _sse({"tipo": "fin_replica"})
 
-    return StreamingResponse(
-        generar(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return StreamingResponse(generar(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+class ConsensoFinalInput(BaseModel):
+    idea_texto: str = Field(min_length=1, max_length=MAX_IDEA)
+    contexto: dict
+    argumentos: list = Field(default_factory=list, max_length=60)
+    rondas: list = Field(default_factory=list, max_length=20)
+    session_id: Optional[str] = Field(default=None, max_length=100)
+    insights_exploracion: Optional[dict] = None
 
 
 @router.post("/debate/consenso-final")
-async def endpoint_consenso_final(body: dict):
-    """
-    Genera el consenso final tomando en cuenta los argumentos iniciales
-    y todas las rondas de réplica del usuario.
-    """
-    idea_texto = body.get("idea_texto", "")
-    contexto_raw = body.get("contexto", {})
-    argumentos_iniciales = body.get("argumentos", [])
-    rondas = body.get("rondas", [])
-    session_id = body.get("session_id")
-    insights_exploracion = body.get("insights_exploracion")
-
-    ctx = ContextoDetectado(**contexto_raw)
-
-    # Combinar argumentos iniciales con respuestas de todas las rondas
-    todos_argumentos = list(argumentos_iniciales)
-    for ronda in rondas:
-        for resp in ronda.get("respuestas", []):
-            todos_argumentos.append(resp)
-
-    consenso = await generar_consenso(
-        todos_argumentos, idea_texto, ctx, session_id,
-        insights_exploracion=insights_exploracion,
+async def endpoint_consenso_final(body: ConsensoFinalInput, request: Request, usuario: dict = USUARIO_LLM):
+    """Consenso final con los argumentos iniciales y todas las rondas de réplica."""
+    if body.session_id and await db.dueno_sesion(body.session_id) not in (None, usuario["id"]):
+        await auditar(request, "idor_bloqueado", "404", user_id=usuario["id"], recurso="consenso-final")
+        raise HTTPException(status_code=404, detail="Sesión no encontrada.")
+    ctx = ContextoDetectado(**body.contexto)
+    todos_argumentos = list(body.argumentos)
+    for ronda in body.rondas:
+        if isinstance(ronda, dict):
+            todos_argumentos.extend(ronda.get("respuestas", []))
+    return await generar_consenso(
+        todos_argumentos, neutralizar(body.idea_texto, MAX_IDEA), ctx, body.session_id,
+        insights_exploracion=body.insights_exploracion,
     )
-    return consenso

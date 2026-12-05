@@ -1,5 +1,6 @@
 'use client'
 import { useState, FormEvent } from 'react'
+import Link from 'next/link'
 import { signIn } from 'next-auth/react'
 import { useAuth } from '@/contexts/AuthContext'
 
@@ -67,8 +68,9 @@ function PasswordChecklist({ rules }: { rules: Rule[] }) {
 
 function getPasswordRules(password: string, confirm?: string): Rule[] {
   return [
-    { label: 'Mínimo 6 caracteres', ok: password.length >= 6 },
+    { label: 'Mínimo 8 caracteres', ok: password.length >= 8 },
     { label: 'Al menos una mayúscula', ok: /[A-Z]/.test(password) },
+    { label: 'Al menos una minúscula', ok: /[a-z]/.test(password) },
     { label: 'Al menos un número', ok: /[0-9]/.test(password) },
     { label: 'Sin espacios', ok: password.length > 0 && !/\s/.test(password) },
     ...(confirm !== undefined
@@ -86,9 +88,10 @@ export default function LoginPage() {
   const [nombre, setNombre] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [aceptaPrivacidad, setAceptaPrivacidad] = useState(false)
 
   const rules = getPasswordRules(password, confirm)
-  const allRulesOk = rules.every(r => r.ok)
+  const allRulesOk = rules.every(r => r.ok) && aceptaPrivacidad
 
   async function handleLogin(e: FormEvent) {
     e.preventDefault()
@@ -109,7 +112,7 @@ export default function LoginPage() {
     setError('')
     setLoading(true)
     try {
-      await register(email, password, nombre || email.split('@')[0])
+      await register(email, password, nombre || email.split('@')[0], aceptaPrivacidad)
     } catch (err: any) {
       setError(err.message || 'Error al crear la cuenta')
     } finally {
@@ -215,6 +218,9 @@ export default function LoginPage() {
                 >
                   {loading ? 'Verificando...' : 'Iniciar sesión'}
                 </button>
+                <Link href="/recuperar" className="text-xs text-gray-500 hover:text-gray-300 text-center transition">
+                  ¿Olvidaste tu contraseña?
+                </Link>
               </form>
 
               <div className="flex items-center justify-between mt-4 pt-4 border-t border-gray-800">
@@ -269,7 +275,7 @@ export default function LoginPage() {
                   <PasswordInput
                     value={password}
                     onChange={setPassword}
-                    placeholder="Ej: Prueba1"
+                    placeholder="Ej: MiIdea2026"
                   />
                   {password.length > 0 && <PasswordChecklist rules={getPasswordRules(password)} />}
                 </div>
@@ -286,6 +292,23 @@ export default function LoginPage() {
                     </p>
                   )}
                 </div>
+
+                <label className="flex items-start gap-2 text-xs text-gray-400 mt-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={aceptaPrivacidad}
+                    onChange={e => setAceptaPrivacidad(e.target.checked)}
+                    className="mt-0.5 accent-blue-600"
+                    required
+                  />
+                  <span>
+                    Leí y acepto el{' '}
+                    <Link href="/privacidad" target="_blank" className="text-blue-400 underline underline-offset-2">
+                      aviso de privacidad
+                    </Link>
+                    , incluido el envío de mis ideas a proveedores de IA fuera del Perú (Ley N.º 29733).
+                  </span>
+                </label>
 
                 {error && <p className="text-red-400 text-xs text-center">{error}</p>}
 
@@ -314,6 +337,12 @@ export default function LoginPage() {
         )}
 
       </div>
+
+      <p className="mt-8 text-[11px] text-gray-600 text-center max-w-sm">
+        Al continuar con Google se te pedirá aceptar el{' '}
+        <Link href="/privacidad" className="underline underline-offset-2 hover:text-gray-400">aviso de privacidad</Link>{' '}
+        antes de usar el sistema.
+      </p>
     </div>
   )
 }

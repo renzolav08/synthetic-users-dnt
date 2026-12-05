@@ -1,4 +1,6 @@
 'use client'
+import AvisoIA from '@/components/AvisoIA'
+import { authFetch, sesionSimli } from '@/utils/api'
 
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -13,7 +15,8 @@ import { beep } from '@/utils/beep'
 import { crearAsignadorDeCaras } from '@/utils/simliFaces'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000/api'
-const SIMLI_KEY = process.env.NEXT_PUBLIC_SIMLI_API_KEY ?? ''
+// La clave de Simli vive solo en el back-end; aquí solo se decide si usar avatares.
+const SIMLI_ACTIVO = process.env.NEXT_PUBLIC_SIMLI_ACTIVO !== 'false'
 
 const MAX_AGENTS = 5
 
@@ -104,7 +107,7 @@ function SlowMirror({ src }: { src: HTMLVideoElement | null }) {
 // ── TTS para debate ───────────────────────────────────────────────────────────
 async function pedirTTSDebate(texto: string, genero: string): Promise<{ wav: string | null; pcm: string | null }> {
   try {
-    const r = await fetch(`${API}/tts`, {
+    const r = await authFetch(`${API}/tts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ texto, genero }),
@@ -372,7 +375,7 @@ export default function DebatePage() {
   async function initSimliAgente(idx: number, genero: string): Promise<void> {
     if (simliConArr.current[idx]) return          // ya conectado
     if (simliInitedIdx.current.has(idx)) return   // ya iniciando
-    if (!SIMLI_KEY || typeof window === 'undefined') return
+    if (!SIMLI_ACTIVO || typeof window === 'undefined') return
     const videoEl = simliVideoEls.current[idx]
     const audioEl = simliAudioEls.current[idx]
     if (!videoEl || !audioEl) return
@@ -390,14 +393,9 @@ export default function DebatePage() {
       try {
         if (attempt > 0) await new Promise(r => setTimeout(r, attempt * 2000))
         if (desmontadoRef.current) return
-        const { SimliClient, generateSimliSessionToken, generateIceServers } = await import('simli-client')
+        const { SimliClient } = await import('simli-client')
         if (desmontadoRef.current) return
-        const { session_token } = await generateSimliSessionToken({
-          apiKey: SIMLI_KEY,
-          config: { faceId, handleSilence: true, maxSessionLength: 600, maxIdleTime: 120 },
-        })
-        if (desmontadoRef.current) return
-        const iceServers = await generateIceServers(SIMLI_KEY)
+        const { session_token, ice_servers: iceServers } = await sesionSimli(faceId, 600, 120)
         if (desmontadoRef.current) return
         const simli = new SimliClient(session_token, videoEl, audioEl, iceServers)
         simliRefsArr.current[idx] = simli
@@ -557,7 +555,7 @@ export default function DebatePage() {
     debateIniciadoRef.current = true
     setEstado('analizando')
     try {
-      const res = await fetch(`${API}/evaluar-stream`, {
+      const res = await authFetch(`${API}/evaluar-stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -634,7 +632,7 @@ export default function DebatePage() {
     const rondaIdx = rondas.length
     setRondas(prev => [...prev, { replica: texto, respuestas: [] }])
     try {
-      const res = await fetch(`${API}/debate/replica`, {
+      const res = await authFetch(`${API}/debate/replica`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idea_texto: idea, replica_usuario: texto, perfiles: argumentos.map(a => ({ nombre: a.agente_nombre, rol: a.agente_rol, categoria: a.agente_categoria, peso: a.agente_peso })), contexto, argumentos_previos: argumentos, session_id: sessionId }),
@@ -669,7 +667,7 @@ export default function DebatePage() {
     setSubtituloActivo('')
     setFaseInteraccion('generando_consenso')
     try {
-      const res = await fetch(`${API}/debate/consenso-final`, {
+      const res = await authFetch(`${API}/debate/consenso-final`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idea_texto: idea, contexto, argumentos, rondas, session_id: sessionId, insights_exploracion: insights_exploracion ?? null }),
@@ -792,6 +790,7 @@ export default function DebatePage() {
               </div>
               {arbol.resumen_ejecutivo && <p className="mt-3 text-sm opacity-80 leading-relaxed border-t border-white/10 pt-3">{arbol.resumen_ejecutivo}</p>}
             </div>
+            <AvisoIA />
             <div className="grid md:grid-cols-2 gap-3">
               {arbol.acuerdos.length > 0 && (
                 <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
