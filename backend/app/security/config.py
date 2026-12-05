@@ -61,12 +61,20 @@ VERSION_AVISO_PRIVACIDAD = os.getenv("VERSION_AVISO_PRIVACIDAD", "1.0-2026-12")
 
 # RNF-SEG-06: CORS al dominio exacto
 _origenes = os.getenv("FRONTEND_ORIGINS", "").strip()
-CORS_ORIGENES = [o.strip().rstrip("/") for o in _origenes.split(",") if o.strip()]
+def _con_esquema(origen: str) -> str:
+    # Un dominio sin esquema (p. ej. "app.vercel.app") nunca coincide con el Origin del navegador
+    if "://" not in origen:
+        local = origen.startswith(("localhost", "127.0.0.1"))
+        origen = ("http://" if local else "https://") + origen
+    return origen.rstrip("/")
+
+
+CORS_ORIGENES = [_con_esquema(o.strip()) for o in _origenes.split(",") if o.strip()]
 if not ES_PRODUCCION:
     CORS_ORIGENES += ["http://localhost:3000", "http://127.0.0.1:3000"]
 
 # URL pública del frontend, para los enlaces de recuperación de contraseña
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+FRONTEND_URL = _con_esquema(os.getenv("FRONTEND_URL", "").strip() or "http://localhost:3000")
 
 # Correo (RF-SEG-08) vía Resend
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
