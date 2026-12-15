@@ -45,7 +45,7 @@ jobs:
           rm "$archivo"
           echo "ARCHIVO=$archivo.gpg" >> "$GITHUB_ENV"
           ls -lh "$archivo.gpg"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ARCHIVO }}
           path: ${{ env.ARCHIVO }}
