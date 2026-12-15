@@ -1,6 +1,6 @@
 numpy==1.26.4
 aiosqlite==0.20.0
-fastapi==0.165.1
+fastapi==0.168.0
 uvicorn[standard]==0.55.0
 langgraph==1.2.25
 openai==1.35.3
