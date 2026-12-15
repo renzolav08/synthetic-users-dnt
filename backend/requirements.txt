@@ -4,7 +4,7 @@ fastapi==0.165.1
 uvicorn[standard]==0.55.0
 langgraph==1.2.25
 openai==1.35.3
-tavily-python==0.3.3
+tavily-python==0.8.5
 pydantic==2.14.4
 pydantic-settings==2.3.4
 sqlalchemy==2.0.31
