@@ -133,6 +133,9 @@ interface ExplorarStore {
   cargandoSintesis: boolean
   errorSintesis: string | null
 
+  // id de la sesión de exploración: memoria por perfil (RF-08) y documentos RAG (RF-20)
+  sessionId: string
+
   // snapshot de conversaciones para historial
   snapshotExploracion: import('@/store/useHistorialStore').SnapshotExploracion | null
 
@@ -141,6 +144,7 @@ interface ExplorarStore {
 
   // setters
   setIdea: (idea: string, sector: string, pais: string) => void
+  asegurarSessionId: () => string
   setContextoAdicional: (ciudad: string, contextoExtra: string) => void
   setSnapshotExploracion: (s: import('@/store/useHistorialStore').SnapshotExploracion) => void
   restaurarDesdeSnapshot: (ideaTexto: string, s: import('@/store/useHistorialStore').SnapshotExploracion) => void
@@ -187,14 +191,31 @@ const inicial = {
   cargandoSintesis: false,
   errorSintesis: null,
   snapshotExploracion: null,
+  sessionId: '',
+}
+
+/** Clave segura de la memoria de un perfil (RF-08): el back-end solo acepta [\w:.-], hasta 60. */
+export function clavePerfil(convKey: string) {
+  return convKey.replace(/[^\w:.-]/g, '_').slice(0, 60)
+}
+
+function nuevoSessionId() {
+  return `expl-${crypto.randomUUID()}`
 }
 
 export const useExplorarStore = create<ExplorarStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
   ...inicial,
 
   setIdea: (idea, sector, pais) => set({ idea, sector, pais }),
+  asegurarSessionId: () => {
+    const actual = get().sessionId
+    if (actual) return actual
+    const nuevo = nuevoSessionId()
+    set({ sessionId: nuevo })
+    return nuevo
+  },
   setContextoAdicional: (ciudad, contextoExtra) => set({ ciudad, contextoExtra }),
   setStakeholders: (list) => set({ stakeholders: list }),
   setSipoc: (list) => set({ sipoc: list }),
@@ -282,6 +303,8 @@ export const useExplorarStore = create<ExplorarStore>()(
       historialPor,
       insightsPor,
       snapshotExploracion: snap,
+      // Al restaurar se recupera la misma sesión: sus documentos y su memoria siguen disponibles
+      sessionId: snap.session_id ?? '',
       stakeholderActivo: stakeholders[0]?.id ?? null,
     })
   },
@@ -298,6 +321,7 @@ export const useExplorarStore = create<ExplorarStore>()(
         ciudad: s.ciudad,
         contextoExtra: s.contextoExtra,
         snapshotExploracion: s.snapshotExploracion,
+        sessionId: s.sessionId,
         stakeholders: s.stakeholders,
         sipoc: s.sipoc,
         perfilesPor: s.perfilesPor,

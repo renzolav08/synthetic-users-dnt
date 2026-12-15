@@ -32,6 +32,16 @@ def ahora_iso() -> str:
     return ahora().isoformat()
 
 
+# RF-17: precio de DeepSeek (deepseek-v4-flash) en US$ por millón de tokens (Tabla 21 del informe).
+# Se puede ajustar sin tocar el código si el proveedor cambia la tarifa.
+PRECIO_ENTRADA_USD_MILLON = float(os.getenv("PRECIO_ENTRADA_USD_MILLON", "0.14"))
+PRECIO_SALIDA_USD_MILLON = float(os.getenv("PRECIO_SALIDA_USD_MILLON", "0.28"))
+
+
+def costo_estimado_usd(tokens_in: int, tokens_out: int) -> float:
+    return (tokens_in * PRECIO_ENTRADA_USD_MILLON + tokens_out * PRECIO_SALIDA_USD_MILLON) / 1_000_000
+
+
 def nuevo_id() -> str:
     return str(uuid.uuid4())
 
@@ -396,7 +406,7 @@ async def save_debate(
     tokens_out: int = 0,
     user_id: str | None = None,
 ):
-    costo = (tokens_in * 0.0025 + tokens_out * 0.010) / 1000
+    costo = costo_estimado_usd(tokens_in, tokens_out)
     await ejecutar(
         """INSERT INTO debate_sessions
            (id, user_id, idea_texto, contexto_json, veredicto, confianza, resumen_ejecutivo,
@@ -421,6 +431,19 @@ async def save_debate(
         tokens_out,
         round(costo, 6),
         ahora_iso(),
+    )
+
+
+async def actualizar_consenso(session_id: str, arbol: dict):
+    """Reemplaza el consenso inicial por el consenso final (tras las réplicas)."""
+    await ejecutar(
+        "UPDATE debate_sessions SET veredicto = ?, confianza = ?, resumen_ejecutivo = ?, arbol_json = ? "
+        "WHERE id = ? AND anonimizada = 0",
+        arbol.get("recomendacion"),
+        arbol.get("nivel_confianza"),
+        arbol.get("resumen_ejecutivo"),
+        json.dumps(arbol, ensure_ascii=False),
+        session_id,
     )
 
 

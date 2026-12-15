@@ -1,5 +1,7 @@
 'use client'
 import AvisoIA from '@/components/AvisoIA'
+import EncuestaDebate from '@/components/EncuestaDebate'
+import { exportarArbolPDF } from '@/utils/pdf'
 import { authFetch, sesionSimli } from '@/utils/api'
 
 import React, { useCallback, useEffect, useRef, useState } from 'react'
@@ -565,7 +567,13 @@ export default function DebatePage() {
           ciudad: ciudadExploracion || undefined,
         }),
       })
-      if (!res.ok || !res.body) throw new Error(`Error ${res.status}`)
+      if (!res.ok || !res.body) {
+        let detalle = `Error ${res.status}`
+        try { const c = await res.json(); if (typeof c?.detail === 'string') detalle = c.detail } catch { /* sin JSON */ }
+        throw new Error(detalle)
+      }
+      // id del debate en el servidor: el historial local usa el mismo para enlazarse
+      let sidStream: string | null = null
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
@@ -595,7 +603,7 @@ export default function DebatePage() {
             try {
               const parsed = JSON.parse(line.slice(6))
               const { tipo, data } = parsed
-              if (tipo === 'session_id')      setSessionId(parsed.session_id)
+              if (tipo === 'session_id')      { sidStream = parsed.session_id; setSessionId(parsed.session_id) }
               else if (tipo === 'contexto')   { setContexto(data); setEstado('buscando_web') }
               else if (tipo === 'datos_web')  setEstado('generando_perfiles')
               else if (tipo === 'perfiles_listos') setEstado('debatiendo')
@@ -605,7 +613,7 @@ export default function DebatePage() {
                 setEstado('consenso')
                 if (idea && data.recomendacion && !yaGuardoRef.current) {
                   yaGuardoRef.current = true
-                  agregarHistorial({ session_id: parsed.session_id ?? crypto.randomUUID(), idea_texto: idea, recomendacion: data.recomendacion, nivel_confianza: data.nivel_confianza ?? 0, resumen_ejecutivo: data.resumen_ejecutivo ?? '', fecha: new Date().toISOString(), exploracion: snapshotExploracion ?? undefined })
+                  agregarHistorial({ session_id: sidStream ?? crypto.randomUUID(), idea_texto: idea, recomendacion: data.recomendacion, nivel_confianza: data.nivel_confianza ?? 0, resumen_ejecutivo: data.resumen_ejecutivo ?? '', fecha: new Date().toISOString(), exploracion: snapshotExploracion ?? undefined })
                 }
               }
               else if (tipo === 'fin') { setEstado('completado'); setFaseInteraccion('preguntando') }
@@ -823,8 +831,13 @@ export default function DebatePage() {
                 <ul className="space-y-1">{arbol.condiciones.map((c, i) => <li key={i} className="text-sm text-yellow-200 flex gap-2"><span className="text-yellow-500 flex-shrink-0">{i+1}.</span>{c}</li>)}</ul>
               </div>
             )}
-            <div className="flex justify-center gap-3 pt-2">
+            <EncuestaDebate sessionId={sessionId} />
+            <div className="flex justify-center gap-3 pt-2 flex-wrap">
               <button onClick={exportarCSV} className="border border-gray-700 text-gray-300 hover:bg-gray-800 px-4 py-2.5 rounded-xl transition text-sm">↓ CSV</button>
+              <button
+                onClick={() => exportarArbolPDF({ idea, ...arbol, argumentos })}
+                className="border border-gray-700 text-gray-300 hover:bg-gray-800 px-4 py-2.5 rounded-xl transition text-sm"
+              >↓ PDF</button>
               <button onClick={() => { reset(); router.push('/app') }} className="bg-blue-600 hover:bg-blue-500 text-white font-semibold px-8 py-2.5 rounded-xl transition text-sm">Evaluar otra idea →</button>
             </div>
           </div>

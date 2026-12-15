@@ -2,7 +2,7 @@
 import { authFetch, sesionSimli } from '@/utils/api'
 
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { useExplorarStore, type PerfilSintetico } from '@/store/useExplorarStore'
+import { useExplorarStore, clavePerfil, type PerfilSintetico } from '@/store/useExplorarStore'
 import { useMic } from '@/hooks/useMic'
 import { MicPreviewModal } from '@/components/MicPreviewModal'
 import { MicAudioBar } from '@/components/MicAudioBar'
@@ -136,7 +136,7 @@ export default function LlamadaExploracion({
   onSupuestosEvaluados,
 }: Props) {
   // Lee historial directamente del store — se persiste en localStorage automáticamente
-  const { historialPor, addMensaje, setInsights: storeSetInsights } = useExplorarStore()
+  const { historialPor, addMensaje, setInsights: storeSetInsights, asegurarSessionId } = useExplorarStore()
   const historial = historialPor[convKey] ?? []
   const [pensando, setPensando] = useState(false)
   const [hablando, setHablando] = useState(false)
@@ -249,6 +249,9 @@ export default function LlamadaExploracion({
           historial: histActual,
           pregunta: texto,
           supuestos_activos: supuestosActivos?.length ? supuestosActivos : null,
+          // RF-08 y RF-20: memoria del perfil y documentos de esta exploración
+          session_id: asegurarSessionId(),
+          perfil_clave: clavePerfil(convKey),
         }),
         signal: ctrl.signal,
       })
@@ -298,7 +301,7 @@ export default function LlamadaExploracion({
       setPensando(false); setSubtitulo('')
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historial, pensando, hablando, convKey, perfil, idea, supuestosActivos])
+  }, [historial, pensando, hablando, convKey, perfil, idea, supuestosActivos, asegurarSessionId])
 
   // Mantener ref fresca
   enviarRef.current = enviarMensaje

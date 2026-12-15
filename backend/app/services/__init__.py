@@ -1535,7 +1535,7 @@ Responde ÚNICAMENTE con un JSON válido con esta estructura:
 
 REGLAS:
 - El SIPOC debe tener al menos 2 elementos por categoría (2 suppliers, 2 inputs, etc.) cuando aplique
-- Identifica entre 3 y 7 stakeholders — cada uno debe mapear a un elemento del SIPOC con es_stakeholder=true
+- Identifica entre 4 y 7 stakeholders (nunca menos de 4) — cada uno debe mapear a un elemento del SIPOC con es_stakeholder=true
 - NO inventes stakeholders que no aparezcan en tu propio SIPOC
 - Sé específico: no "usuarios" genérico, sino quiénes exactamente (ej: "Madres trabajadoras 30-45 años", "Directores de compras de PYMEs")
 - Las preguntas_clave deben ser abiertas y orientadas a descubrir problemas reales, NO validar la solución

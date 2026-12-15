@@ -156,6 +156,7 @@ class ConversacionInput(BaseModel):
     pregunta: str = Field(min_length=1, max_length=MAX_PREGUNTA)
     supuestos_activos: Optional[list] = Field(default=None, max_length=40)
     session_id: Optional[str] = Field(default=None, max_length=100)  # para memoria vectorial y RAG
+    perfil_clave: Optional[str] = Field(default=None, max_length=60, pattern=r"^[\w:.\-]+$")  # memoria propia del perfil
 
 class RespuestaConversacion(BaseModel):
     respuesta: str

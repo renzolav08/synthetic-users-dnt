@@ -50,6 +50,7 @@ export type StakeholderSnapshot = {
 
 export type SnapshotExploracion = {
   stakeholders: StakeholderSnapshot[]
+  session_id?: string
 }
 
 export type EntradaHistorial = {

@@ -46,6 +46,7 @@ from app.security.deps import (
     auditar, consumir_cuota_debate, exigir_sesion_propia, puede_ver_debate,
     requiere, requiere_consentimiento, usuario_actual, usuario_llm,
 )
+from app.security.integridad import CAMPO_FIRMA, firmar_sintesis, verificar_sintesis
 from app.security.llm_guard import delimitar, detectar_inyeccion, neutralizar
 from app.security.ratelimit import limitador
 from app.security.roles import Permiso, Rol, tiene_permiso
@@ -69,6 +70,22 @@ async def _vigilar_inyeccion(request: Request, usuario: dict, *textos: Optional[
     if hallazgos:
         await auditar(request, "posible_prompt_injection", "neutralizado",
                       user_id=usuario["id"], detalle=f"{len(hallazgos)} patrón(es)")
+
+
+async def _insights_verificados(request: Request, usuario: dict, insights: Optional[dict]) -> Optional[dict]:
+    """
+    RF-11: la síntesis de la exploración pesa en el veredicto, así que solo se
+    acepta la que firmó el servidor para este usuario (sin cambios en el navegador).
+    """
+    if not insights:
+        return None
+    if not verificar_sintesis(insights, usuario["id"]):
+        await auditar(request, "sintesis_no_verificada", "400", user_id=usuario["id"])
+        raise HTTPException(
+            status_code=400,
+            detail="La síntesis de la exploración no es válida o fue modificada. Vuelve a generarla desde la síntesis.",
+        )
+    return {k: v for k, v in insights.items() if k != CAMPO_FIRMA}
 
 
 def _limpia_idea(idea: IdeaInput) -> IdeaInput:
@@ -226,9 +243,10 @@ async def generar_perfiles(idea: IdeaInput, request: Request, usuario: dict = US
 @router.post("/debate")
 async def debate_completo(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
     """Nodos 1+2+3+4: pipeline hasta el debate adversarial (sin streaming)."""
+    insights = await _insights_verificados(request, usuario, idea.insights_exploracion)
     await consumir_cuota_debate(request, usuario)
     await _vigilar_inyeccion(request, usuario, idea.idea_texto)
-    idea = _limpia_idea(idea)
+    idea = _limpia_idea(idea).model_copy(update={"insights_exploracion": insights})
     contexto = await detectar_contexto(idea.idea_texto)
     datos_web = await buscar_contexto_web(contexto)
     perfiles = await generar_todos_los_perfiles(contexto, datos_web)
@@ -240,9 +258,10 @@ async def debate_completo(idea: IdeaInput, request: Request, usuario: dict = USU
 @router.post("/evaluar")
 async def evaluar_idea(idea: IdeaInput, request: Request, usuario: dict = USUARIO_LLM):
     """Pipeline COMPLETO sin streaming — Nodos 1 a 5."""
+    insights = await _insights_verificados(request, usuario, idea.insights_exploracion)
     await consumir_cuota_debate(request, usuario)
     await _vigilar_inyeccion(request, usuario, idea.idea_texto)
-    idea = _limpia_idea(idea)
+    idea = _limpia_idea(idea).model_copy(update={"insights_exploracion": insights})
     contexto = await detectar_contexto(idea.idea_texto)
     datos_web = await buscar_contexto_web(contexto)
     perfiles = await generar_todos_los_perfiles(contexto, datos_web)
@@ -259,10 +278,11 @@ async def evaluar_stream(idea: IdeaInput, request: Request, usuario: dict = USUA
       detectar_contexto → buscar_web → generar_perfiles
         → debate_agente_0 … debate_agente_N → generar_consenso
     """
+    insights = await _insights_verificados(request, usuario, idea.insights_exploracion)
     await consumir_cuota_debate(request, usuario)
     await _vigilar_inyeccion(request, usuario, idea.idea_texto, idea.contexto_extra)
     idea_original = idea.idea_texto
-    idea = _limpia_idea(idea)
+    idea = _limpia_idea(idea).model_copy(update={"insights_exploracion": insights})
     session_id = str(uuid.uuid4())
     await db.registrar_sesion(session_id, usuario["id"], "debate")
     user_id = usuario["id"]
@@ -421,6 +441,13 @@ async def endpoint_conversar(conv: ConversacionInput, request: Request, usuario:
     """Nodo 2 — conversación con un perfil sintético (con memoria y RAG del propio usuario)."""
     session_id = conv.session_id
     await exigir_sesion_propia(request, session_id, usuario, "exploracion")
+    # RF-08: memoria vectorial propia de cada perfil dentro de la exploración, para
+    # que un perfil no "recuerde" lo que se habló con otro. Se registra a nombre del
+    # usuario, así el borrado de la cuenta (ARCO) también elimina esos vectores.
+    memoria_id = session_id
+    if session_id and conv.perfil_clave:
+        memoria_id = f"{session_id}::{conv.perfil_clave}"[:100]
+        await exigir_sesion_propia(request, memoria_id, usuario, "memoria")
     await _vigilar_inyeccion(request, usuario, conv.pregunta)
 
     pregunta = neutralizar(conv.pregunta, MAX_PREGUNTA)
@@ -436,7 +463,7 @@ async def endpoint_conversar(conv: ConversacionInput, request: Request, usuario:
         historial=[m.model_dump() for m in conv.historial],
         pregunta=pregunta,
         supuestos_activos=conv.supuestos_activos,
-        session_id=session_id,
+        session_id=memoria_id,
     )
 
 
@@ -456,6 +483,9 @@ async def subir_documento(
         raise HTTPException(status_code=400, detail="El documento está vacío o no se pudo extraer texto.")
     await _vigilar_inyeccion(request, usuario, texto[:20000])
     chunks = await indexar_documento(session_id, nombre, texto)
+    if not chunks:
+        # Sin almacén vectorial o sin embeddings: no se informa éxito si nada quedó indexado
+        raise HTTPException(status_code=503, detail="No se pudo indexar el documento en este momento. Intenta de nuevo más tarde.")
     await auditar(request, "documento_subido", "ok", user_id=usuario["id"],
                   detalle=f"{len(datos)} bytes, {chunks} fragmentos")
     return {"ok": True, "chunks_indexados": chunks, "nombre": nombre}
@@ -485,7 +515,11 @@ async def endpoint_sintetizar_exploracion(body: SintesisInput, request: Request,
     """Informe de síntesis (JTBD, patrones, validación del problema y siguiente paso)."""
     await _vigilar_inyeccion(request, usuario, body.idea_texto)
     body = body.model_copy(update={"idea_texto": neutralizar(body.idea_texto, MAX_IDEA)})
-    return await sintetizar_exploracion(body)
+    sintesis = await sintetizar_exploracion(body)
+    datos = sintesis.model_dump() if hasattr(sintesis, "model_dump") else dict(sintesis)
+    # RF-11: firma para que el debate use la confianza calculada aquí, no una editada
+    datos[CAMPO_FIRMA] = firmar_sintesis(datos, usuario["id"])
+    return datos
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -627,7 +661,7 @@ async def endpoint_encuesta(body: EncuestaInput, request: Request,
 async def endpoint_tokens(session_id: str, usuario: dict = Depends(requiere(Permiso.PANEL_CONSUMO))):
     """Consumo de tokens de una sesión de debate."""
     tokens = get_session_tokens(session_id)
-    costo = (tokens["tokens_in"] * 0.0025 + tokens["tokens_out"] * 0.010) / 1000
+    costo = db.costo_estimado_usd(tokens["tokens_in"], tokens["tokens_out"])
     return {**tokens, "costo_estimado_usd": round(costo, 6)}
 
 
@@ -689,15 +723,24 @@ class ConsensoFinalInput(BaseModel):
 @router.post("/debate/consenso-final")
 async def endpoint_consenso_final(body: ConsensoFinalInput, request: Request, usuario: dict = USUARIO_LLM):
     """Consenso final con los argumentos iniciales y todas las rondas de réplica."""
-    if body.session_id and await db.dueno_sesion(body.session_id) not in (None, usuario["id"]):
+    dueno = await db.dueno_sesion(body.session_id) if body.session_id else None
+    if body.session_id and dueno not in (None, usuario["id"]):
         await auditar(request, "idor_bloqueado", "404", user_id=usuario["id"], recurso="consenso-final")
         raise HTTPException(status_code=404, detail="Sesión no encontrada.")
+    insights = await _insights_verificados(request, usuario, body.insights_exploracion)
     ctx = ContextoDetectado(**body.contexto)
     todos_argumentos = list(body.argumentos)
     for ronda in body.rondas:
         if isinstance(ronda, dict):
             todos_argumentos.extend(ronda.get("respuestas", []))
-    return await generar_consenso(
+    consenso = await generar_consenso(
         todos_argumentos, neutralizar(body.idea_texto, MAX_IDEA), ctx, body.session_id,
-        insights_exploracion=body.insights_exploracion,
+        insights_exploracion=insights,
     )
+    # RF-17: el historial guarda el consenso final (con las réplicas), no solo el inicial
+    if body.session_id and dueno == usuario["id"] and isinstance(consenso, dict) and consenso:
+        try:
+            await db.actualizar_consenso(body.session_id, consenso)
+        except Exception as e:
+            logger.error("No se pudo guardar el consenso final: %s", type(e).__name__)
+    return consenso

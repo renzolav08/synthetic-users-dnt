@@ -1,11 +1,12 @@
 'use client'
 import AvisoIA from '@/components/AvisoIA'
+import DocumentosExploracion from '@/components/DocumentosExploracion'
 import { authFetch } from '@/utils/api'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useRouter } from 'next/navigation'
-import { useExplorarStore, type PerfilSintetico, type Stakeholder, type InsightsJTBD } from '@/store/useExplorarStore'
+import { useExplorarStore, clavePerfil, type PerfilSintetico, type Stakeholder, type InsightsJTBD } from '@/store/useExplorarStore'
 import { useSupuestosStore, type Supuesto } from '@/store/useSupuestosStore'
 import { useHistorialStore } from '@/store/useHistorialStore'
 import AvatarHablante from '@/components/AvatarHablante'
@@ -529,7 +530,7 @@ function PerfilesPanel({
 
 // ─── Panel derecho: conversación ─────────────────────────────────────────────
 function ConversacionPanel({ perfil, convKey, idea }: { perfil: PerfilSintetico; convKey: string; idea: string }) {
-  const { historialPor, insightsPor, addMensaje, setInsights, setRespondiendo, respondiendo } = useExplorarStore()
+  const { historialPor, insightsPor, addMensaje, setInsights, setRespondiendo, respondiendo, asegurarSessionId } = useExplorarStore()
   const { supuestos, activosIds, registrarEvidencia } = useSupuestosStore()
 
   const historial = historialPor[convKey] ?? []
@@ -574,6 +575,9 @@ function ConversacionPanel({ perfil, convKey, idea }: { perfil: PerfilSintetico;
           supuestos_activos: supuestosActivos.length > 0
             ? supuestosActivos.map(s => ({ id: s.id, enunciado: s.enunciado }))
             : null,
+          // RF-08 y RF-20: memoria del perfil y documentos de esta exploración
+          session_id: asegurarSessionId(),
+          perfil_clave: clavePerfil(convKey),
         }),
       })
       const data = await res.json()
@@ -864,6 +868,7 @@ export default function ExplorarPage() {
 
       // Guardar snapshot de conversaciones para el historial
       const snap = {
+        session_id: useExplorarStore.getState().asegurarSessionId(),
         stakeholders: sks.map(sk => ({
           stakeholder_id: sk.id,
           stakeholder_nombre: sk.nombre,
@@ -972,6 +977,7 @@ export default function ExplorarPage() {
         </button>
         <p className="text-gray-500 text-xs text-center truncate flex-1 hidden md:block">{idea}</p>
         <div className="flex items-center gap-2 flex-shrink-0">
+          {stakeholders.length > 0 && <DocumentosExploracion />}
           {stakeholders.length > 0 && !cargandoSintesis && (
             <div className="hidden md:flex items-center gap-2">
               <div className="flex items-center gap-1">
