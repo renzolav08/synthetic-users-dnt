@@ -18,7 +18,7 @@ bcrypt==4.0.1
 python-multipart==0.0.34
 gTTS==2.5.1
 edge-tts==6.1.12
-groq==0.9.0
+groq==1.7.0
 miniaudio==1.61
 pypdf==7.2.0
 sentry-sdk==2.14.0
